@@ -1,67 +1,59 @@
 package com.fonmap.application.service.reconciliation;
 
-import com.fonmap.application.service.drift.dto.DriftedHoldingDto;
+import com.fonmap.application.service.backtest.BacktestCacheService;
+import com.fonmap.application.service.drift.WeightDriftService;
 import com.fonmap.application.service.reconciliation.dto.ReconciliationDto;
 import com.fonmap.domain.entity.EstimateRun;
 import com.fonmap.domain.entity.Fund;
 import com.fonmap.domain.entity.FundSnapshot;
 import com.fonmap.domain.entity.Holding;
 import com.fonmap.domain.entity.ReconciliationResult;
+import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.infrastructure.client.HistoricalPriceProvider;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.tefas.TefasClient;
 import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
+import com.fonmap.infrastructure.config.PolicyRateProperties;
 import com.fonmap.infrastructure.repository.EstimateRunRepository;
 import com.fonmap.infrastructure.repository.FundRepository;
+import com.fonmap.infrastructure.repository.FundSnapshotRepository;
+import com.fonmap.infrastructure.repository.HoldingRepository;
+import com.fonmap.infrastructure.repository.MarketHolidayRepository;
 import com.fonmap.infrastructure.repository.ReconciliationResultRepository;
+import com.fonmap.infrastructure.service.InstrumentClassificationService;
+import com.fonmap.infrastructure.service.PriceService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * ReconciliationService — Gece TEFAS Mutabakatı ve Model Doğrulama Servisi
- * ==========================================================================
- *
- * SİSTEMDEKİ ROLÜ:
- * Fonmap platformunun "Hakem ve Kalite Kontrol" servisidir.
- * Seans saatleri (10:00 - 18:10) boyunca hisse bazlı dinamik modelimizin
- * ürettiği
- * son tahmini, gece saat 23:00'te TEFAS'ın yayımladığı kesinleşmiş resmi fiyat
- * ve getiriyle
- * karşılaştırır.
- *
- * NEDEN BU SERVİS VAR?
- * 1. Şeffaflık ve Hesap Verebilirlik: "Modelimiz ne kadar doğru tahmin etti?"
- * sorusunun cevabıdır.
- * 2. Model Kalite Ölçümü: MAE (Ortalama Mutlak Hata) ve RMSE (Kök Ortalama Kare
- * Hata)
- * istatistiklerini üreterek sistemin matematiksel başarısını belgeler.
- * 3. Backtest ve Sürekli İyileştirme: Hangi fonlarda veya hangi piyasa
- * koşullarında
- * tahminlerin saptığını ortaya çıkarır.
- *
- * ÇALIŞMA ZAMANI:
- * Her iş günü gecesi saat 23:00'te otomatik cron worker tarafından tetiklenir
- * veya admin panelinden geçmiş günler için manuel çalıştırılabilir.
+ * Gün sonu model tahminlerini resmi TEFAS getirileriyle karşılaştıran mutabakat servisi.
+ * Eksik seans içi tahminleri tarihsel kapanışlarla yeniden kurgular, sapmaları kaydeder ve
+ * MAE, RMSE ile yön doğruluğu metriklerini hesaplar.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ReconciliationService {
+
+    private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
+    private static final int CALC_SCALE = 6;
+    private static final int MSE_SCALE = 16;
 
     private final FundRepository fundRepository;
     private final EstimateRunRepository estimateRunRepository;
@@ -69,40 +61,56 @@ public class ReconciliationService {
     private final TefasClient tefasClient;
 
     @Autowired(required = false)
-    private com.fonmap.infrastructure.repository.FundSnapshotRepository fundSnapshotRepository;
+    private FundSnapshotRepository fundSnapshotRepository;
 
     @Autowired(required = false)
-    private com.fonmap.infrastructure.repository.HoldingRepository holdingRepository;
+    private HoldingRepository holdingRepository;
 
     @Autowired(required = false)
-    private com.fonmap.infrastructure.service.PriceService priceService;
+    private PriceService priceService;
 
     @Autowired(required = false)
-    private com.fonmap.application.service.drift.WeightDriftService weightDriftService;
+    private WeightDriftService weightDriftService;
 
     @Autowired(required = false)
     private HistoricalPriceProvider historicalPriceProvider;
 
     @Autowired(required = false)
-    private com.fonmap.infrastructure.repository.MarketHolidayRepository marketHolidayRepository;
+    private MarketHolidayRepository marketHolidayRepository;
 
-    @Value("${fonmap.macro.policy-rate:0.45}")
-    private BigDecimal defaultPolicyRate = new BigDecimal("0.45");
+    @Autowired(required = false)
+    private InstrumentClassificationService classificationService = new InstrumentClassificationService();
+
+    @Autowired(required = false)
+    private PolicyRateProperties policyRateProperties = new PolicyRateProperties();
+
+    @Autowired(required = false)
+    private Clock clock = Clock.system(ISTANBUL_ZONE);
+
+    @Autowired(required = false)
+    private TransactionTemplate transactionTemplate;
+
+    @Autowired(required = false)
+    private BacktestCacheService backtestCacheService;
+
+    private InstrumentClassificationService classifier() {
+        return classificationService != null ? classificationService : new InstrumentClassificationService();
+    }
+
+    private BigDecimal effectivePolicyRate() {
+        return policyRateProperties != null
+                ? policyRateProperties.getEffectivePolicyRate()
+                : PolicyRateProperties.DEFAULT_POLICY_RATE;
+    }
+
+    private Clock effectiveClock() {
+        return clock != null ? clock : Clock.system(ISTANBUL_ZONE);
+    }
 
     /**
-     * Finansal hesaplamalar için standart yuvarlama hassasiyeti (6 basamak).
+     * Belirtilen fon ve işlem günü için seans sonu tahmini ile resmi TEFAS getirisini karşılaştırır;
+     * sapmayı (errorDiff = tahmin - gerçek) veritabanına işler ve ilgili backtest önbelleğini temizler.
      */
-    private static final int CALC_SCALE = 6;
-
-    /**
-     * Tek bir fon için belirli bir işlem gününün mutabakatını yapar ve veritabanına
-     * kaydeder.
-     *
-     * @param fundCode   Fon borsa kodu (Örn: "THF", "TLY", "TTE")
-     * @param targetDate Mutabakat yapılacak işlem günü tarihi (Örn: 2026-09-22)
-     * @return Mutabakat sonuç DTO'su
-     */
-    @Transactional
     public ReconciliationDto reconcileFund(String fundCode, LocalDate targetDate) {
         if (fundCode == null || fundCode.isBlank()) {
             throw new IllegalArgumentException("Fon kodu boş olamaz.");
@@ -111,95 +119,70 @@ public class ReconciliationService {
             throw new IllegalArgumentException("Mutabakat tarihi boş olamaz.");
         }
 
-        String cleanCode = fundCode.trim().toUpperCase();
+        String cleanCode = fundCode.trim().toUpperCase(Locale.ROOT);
 
-        // 1. Fonun sistemde var olduğunu doğrula
         Fund fund = fundRepository.findByCode(cleanCode)
                 .orElseThrow(() -> new IllegalArgumentException("Fon veritabanında bulunamadı: " + cleanCode));
 
-        // 2. AŞAMA: O günün seans sonu (18:10 civarı) üretilen son tahminimizi çek
         LocalDateTime startOfDay = targetDate.atStartOfDay();
         LocalDateTime endOfDay = targetDate.atTime(23, 59, 59);
 
-        List<EstimateRun> dailyEstimates = estimateRunRepository.findEstimateHistory(fund.getId(), startOfDay,
-                endOfDay);
+        List<EstimateRun> dailyEstimates = estimateRunRepository.findEstimateHistory(fund.getId(), startOfDay, endOfDay);
 
         BigDecimal predictedReturn;
         if (!dailyEstimates.isEmpty()) {
-            // Günün en son üretilen tahmini kapanış tahminimizdir
             EstimateRun finalEstimate = dailyEstimates.get(dailyEstimates.size() - 1);
             predictedReturn = finalEstimate.getEstimatedReturn();
         } else {
-            // Canlı kayıt yoksa (bilgisayar o gün kapalıydı vb.), model simülasyonu ile o
-            // günün tahminini geriye dönük hesapla
             predictedReturn = reconstructPredictedReturn(fund, targetDate);
             if (predictedReturn == null) {
-                log.warn(
-                        "[Reconciliation] [STATUS=UNVERIFIED] [REASON=NO_DATA] Fon='{}' için {} tarihinde hiçbir tahmin veya portföy verisi bulunamadı.",
+                log.warn("[Reconciliation] [STATUS=UNVERIFIED] Fon='{}' için {} tarihinde tahmin veya portföy verisi yok.",
                         cleanCode, targetDate);
-                return buildUnverifiedDto(fund, targetDate, "O güne ait seans tahmin kaydı bulunmuyor.");
+                return buildUnverifiedDto(fund, targetDate);
             }
-            log.info(
-                    "[Reconciliation] [STATUS=RECONSTRUCTED] [DATE={}] Fon='{}' canlı kayıt yoktu, model tahmini geriye dönük üretildi: %{}",
+            log.info("[Reconciliation] [STATUS=RECONSTRUCTED] [DATE={}] Fon='{}' tahmini geriye dönük üretildi: %{}",
                     targetDate, cleanCode,
                     predictedReturn.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP));
         }
 
-        // 3. AŞAMA: TEFAS'tan o günün resmi gerçekleşen getirisini çek
         Optional<TefasFundDto> tefasOpt = tefasClient.fetchFundPrice(cleanCode, targetDate);
 
         if (tefasOpt.isEmpty() || tefasOpt.get().getDailyReturn() == null) {
-            log.warn(
-                    "[Reconciliation] [STATUS=PENDING] [DATE={}] TEFAS'ta fon '{}' için resmi getiri henüz yayımlanmamış.",
+            log.warn("[Reconciliation] [STATUS=PENDING] [DATE={}] TEFAS'ta fon '{}' için resmi getiri henüz yok.",
                     targetDate, cleanCode);
             return buildPendingDto(fund, targetDate, predictedReturn);
         }
 
         TefasFundDto tefasData = tefasOpt.get();
-        BigDecimal actualReturn = tefasData.getDailyReturn();
-
-        // 4. AŞAMA: Hata Metriklerini Hesapla
-        // errorDiff = predictedReturn - actualReturn
-        BigDecimal errorDiff = predictedReturn.subtract(actualReturn).setScale(CALC_SCALE, RoundingMode.HALF_UP);
-        // absoluteError = |errorDiff|
-        BigDecimal absoluteError = errorDiff.abs().setScale(CALC_SCALE, RoundingMode.HALF_UP);
-
-        LocalDateTime now = LocalDateTime.now();
-
-        // 5. AŞAMA: Veritabanına Kalıcı Kayıt (Varsa güncelle, yoksa yeni ekle)
-        Optional<ReconciliationResult> existingRecord = reconciliationResultRepository
-                .findByFundIdAndDateWithFund(fund.getId(), targetDate);
-
-        ReconciliationResult resultEntity;
-        if (existingRecord.isPresent()) {
-            resultEntity = existingRecord.get();
-            resultEntity.setPredictedReturn(predictedReturn);
-            resultEntity.setActualReturn(actualReturn);
-            resultEntity.setErrorDiff(errorDiff);
-            resultEntity.setAbsoluteError(absoluteError);
-            resultEntity.setIsVerified(true);
-        } else {
-            resultEntity = ReconciliationResult.builder()
-                    .fund(fund)
-                    .date(targetDate)
-                    .predictedReturn(predictedReturn)
-                    .actualReturn(actualReturn)
-                    .errorDiff(errorDiff)
-                    .absoluteError(absoluteError)
-                    .isVerified(true)
-                    .build();
+        if (tefasData.getPriceDate() != null && !tefasData.getPriceDate().equals(targetDate)) {
+            log.warn("[Reconciliation] [STATUS=PENDING] [DATE_MISMATCH] Fon='{}': Hedef={}, TEFAS={}.",
+                    cleanCode, targetDate, tefasData.getPriceDate());
+            return buildPendingDto(fund, targetDate, predictedReturn);
         }
 
-        ReconciliationResult savedResult = reconciliationResultRepository.save(resultEntity);
+        BigDecimal actualReturn = tefasData.getDailyReturn();
 
-        log.info(
-                "[ReconciliationService] Mutabakat tamamlandı: Fon='{}', Tarih={}, Tahmin=%{}, Gerçek=%{}, Sapma=%{} (Mutlak Hata: %{})",
-                cleanCode,
-                targetDate,
+        BigDecimal errorDiff = predictedReturn.subtract(actualReturn).setScale(CALC_SCALE, RoundingMode.HALF_UP);
+        BigDecimal absoluteError = errorDiff.abs().setScale(CALC_SCALE, RoundingMode.HALF_UP);
+
+        LocalDateTime now = LocalDateTime.now(effectiveClock());
+
+        ReconciliationResult savedResult = persistReconciliationInTransaction(
+                fund, targetDate, predictedReturn, actualReturn, errorDiff, absoluteError);
+
+        if (backtestCacheService != null) {
+            try {
+                backtestCacheService.evict(cleanCode);
+            } catch (Exception e) {
+                log.warn("[ReconciliationService] Backtest cache temizleme uyarisi: {}", e.getMessage());
+            }
+        }
+
+        log.info("[ReconciliationService] Mutabakat tamamlandı: Fon='{}', Tarih={}, Tahmin=%{}, Gerçek=%{}, Sapma=%{}",
+                cleanCode, targetDate,
                 predictedReturn.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP),
                 actualReturn.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP),
-                errorDiff.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP),
-                absoluteError.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP));
+                errorDiff.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP));
 
         return ReconciliationDto.builder()
                 .id(savedResult.getId())
@@ -215,50 +198,75 @@ public class ReconciliationService {
                 .build();
     }
 
+    private ReconciliationResult persistReconciliationInTransaction(
+            Fund fund,
+            LocalDate targetDate,
+            BigDecimal predictedReturn,
+            BigDecimal actualReturn,
+            BigDecimal errorDiff,
+            BigDecimal absoluteError) {
+        java.util.function.Supplier<ReconciliationResult> action = () -> {
+            Optional<ReconciliationResult> existingRecord = reconciliationResultRepository
+                    .findByFundIdAndDateWithFund(fund.getId(), targetDate);
+
+            ReconciliationResult resultEntity;
+            if (existingRecord.isPresent()) {
+                resultEntity = existingRecord.get();
+                resultEntity.setPredictedReturn(predictedReturn);
+                resultEntity.setActualReturn(actualReturn);
+                resultEntity.setErrorDiff(errorDiff);
+                resultEntity.setAbsoluteError(absoluteError);
+                resultEntity.setIsVerified(true);
+            } else {
+                resultEntity = ReconciliationResult.builder()
+                        .fund(fund)
+                        .date(targetDate)
+                        .predictedReturn(predictedReturn)
+                        .actualReturn(actualReturn)
+                        .errorDiff(errorDiff)
+                        .absoluteError(absoluteError)
+                        .isVerified(true)
+                        .build();
+            }
+            return reconciliationResultRepository.save(resultEntity);
+        };
+
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> action.get());
+        }
+        return action.get();
+    }
+
     /**
-     * Sistemdeki tüm aktif fonlar için belirli bir günün gece mutabakatını topluca
-     * çalıştırır.
-     * Gece 23:00'te tetiklenen otomatik Cron Job bu metodu çağırır.
-     *
-     * @param targetDate Mutabakat tarihi
-     * @return Tüm aktif fonların mutabakat sonuç listesi
+     * Tüm aktif fonlar için hedef işlem gününün toplu TEFAS mutabakatını yürütür.
      */
-    @Transactional
     public List<ReconciliationDto> reconcileAllActiveFunds(LocalDate targetDate) {
-        log.info("[ReconciliationService] Tüm aktif fonlar için {} tarihli toplu mutabakat başlatılıyor...",
-                targetDate);
+        log.info("[ReconciliationService] Tüm aktif fonlar için {} tarihli toplu mutabakat başlatılıyor...", targetDate);
 
         List<Fund> activeFunds = fundRepository.findAllActiveFundsOrdered();
         List<ReconciliationDto> results = new ArrayList<>(activeFunds.size());
 
         for (Fund fund : activeFunds) {
             try {
-                ReconciliationDto dto = reconcileFund(fund.getCode(), targetDate);
-                results.add(dto);
+                results.add(reconcileFund(fund.getCode(), targetDate));
             } catch (Exception e) {
-                log.error("[ReconciliationService] Fon '{}' için mutabakat sırasında hata oluştu: {}",
-                        fund.getCode(), e.getMessage());
+                log.error("[ReconciliationService] Fon '{}' mutabakat hatası: {}", fund.getCode(), e.getMessage());
             }
         }
 
-        log.info("[ReconciliationService] Toplu mutabakat tamamlandı. Toplam işlenen fon: {}", results.size());
+        log.info("[ReconciliationService] Toplu mutabakat tamamlandı. İşlenen fon: {}", results.size());
         return results;
     }
 
     /**
-     * Bir fonun geçmiş mutabakat kayıtlarını analiz ederek modelin matematiksel
-     * başarı karnesini (MAE, RMSE, Yön Doğruluğu) hesaplar.
-     *
-     * @param fundCode  Fon borsa kodu
-     * @param lastNDays Son kaç iş günü baz alınsın? (0 veya negatif ise tüm geçmiş)
-     * @return Başarı metrikleri DTO'su
+     * Fonun son {@code lastNDays} doğrulanmış mutabakat kaydı üzerinden MAE, RMSE ve yön doğruluğunu hesaplar.
      */
     public ReconciliationDto.PerformanceMetrics calculateMetrics(String fundCode, int lastNDays) {
         if (fundCode == null || fundCode.isBlank()) {
             throw new IllegalArgumentException("Fon kodu boş olamaz.");
         }
 
-        Fund fund = fundRepository.findByCode(fundCode.trim().toUpperCase())
+        Fund fund = fundRepository.findByCode(fundCode.trim().toUpperCase(Locale.ROOT))
                 .orElseThrow(() -> new IllegalArgumentException("Fon bulunamadı: " + fundCode));
 
         List<ReconciliationResult> records = reconciliationResultRepository.findByFundIdOrderByDateDesc(fund.getId())
@@ -289,34 +297,26 @@ public class ReconciliationService {
             BigDecimal absErr = r.getAbsoluteError();
             totalAbsError = totalAbsError.add(absErr);
 
-            // Karesel Hata: (errorDiff)^2
             BigDecimal errDiff = r.getErrorDiff() != null ? r.getErrorDiff() : absErr;
             totalSquaredError = totalSquaredError.add(errDiff.multiply(errDiff));
 
-            // Yön Doğruluğu: Tahmin ve gerçek aynı yönde mi? (İkisi de pozitif veya ikisi
-            // de negatif)
             BigDecimal pred = r.getPredictedReturn();
             BigDecimal act = r.getActualReturn();
-            if (pred != null && act != null) {
-                // pred * act >= 0 ise yön doğru tahmin edilmiş demektir
-                if (pred.multiply(act).compareTo(BigDecimal.ZERO) >= 0) {
-                    correctDirectionDays++;
-                }
+            if (pred != null && act != null && pred.signum() == act.signum()) {
+                correctDirectionDays++;
             }
         }
 
-        // MAE = Σ |error| / N
-        BigDecimal mae = totalAbsError.divide(BigDecimal.valueOf(count), CALC_SCALE, RoundingMode.HALF_UP);
+        // MAE = (1/N) * Σ|e_i|, RMSE = sqrt((1/N) * Σe_i^2)
+        BigDecimal countBd = BigDecimal.valueOf(count);
+        BigDecimal mae = totalAbsError.divide(countBd, CALC_SCALE, RoundingMode.HALF_UP);
 
-        // RMSE = sqrt( Σ (error)^2 / N )
-        BigDecimal meanSquaredError = totalSquaredError.divide(BigDecimal.valueOf(count), CALC_SCALE,
-                RoundingMode.HALF_UP);
-        BigDecimal rmse = meanSquaredError.sqrt(new MathContext(CALC_SCALE + 2, RoundingMode.HALF_UP))
+        BigDecimal meanSquaredError = totalSquaredError.divide(countBd, MSE_SCALE, RoundingMode.HALF_UP);
+        BigDecimal rmse = meanSquaredError.sqrt(new MathContext(12, RoundingMode.HALF_UP))
                 .setScale(CALC_SCALE, RoundingMode.HALF_UP);
 
-        // Yön Doğruluğu Oranı: doğruGün / toplamGün
         BigDecimal directionalAccuracy = BigDecimal.valueOf(correctDirectionDays)
-                .divide(BigDecimal.valueOf(count), 4, RoundingMode.HALF_UP);
+                .divide(countBd, 4, RoundingMode.HALF_UP);
 
         return ReconciliationDto.PerformanceMetrics.builder()
                 .fundCode(fund.getCode())
@@ -327,7 +327,7 @@ public class ReconciliationService {
                 .build();
     }
 
-    private ReconciliationDto buildUnverifiedDto(Fund fund, LocalDate date, String reason) {
+    private ReconciliationDto buildUnverifiedDto(Fund fund, LocalDate date) {
         return ReconciliationDto.builder()
                 .fundCode(fund.getCode())
                 .fundTitle(fund.getTitle())
@@ -337,7 +337,7 @@ public class ReconciliationService {
                 .errorDiff(BigDecimal.ZERO)
                 .absoluteError(BigDecimal.ZERO)
                 .isVerified(false)
-                .verifiedAt(LocalDateTime.now())
+                .verifiedAt(LocalDateTime.now(effectiveClock()))
                 .build();
     }
 
@@ -351,34 +351,25 @@ public class ReconciliationService {
                 .errorDiff(null)
                 .absoluteError(null)
                 .isVerified(false)
-                .verifiedAt(LocalDateTime.now())
+                .verifiedAt(LocalDateTime.now(effectiveClock()))
                 .build();
     }
 
     /**
-     * Canlı EstimateRun kaydı bulunamadığında (uygulama kapalıydı vb.),
-     * o gün için yürürlükte olan portföy snapshot'ı ve hisse kapanış fiyatlarıyla
-     * model tahminini geriye dönük (Point-in-Time) olarak simüle eder.
+     * İlgili günde canlı tahmin kaydı yoksa point-in-time snapshot, ağırlık kayması ve tarihsel
+     * kapanışlarla net getiriyi geriye dönük kurgular; kapsama %50 altındaysa {@code null} döner.
      */
     BigDecimal reconstructPredictedReturn(Fund fund, LocalDate targetDate) {
         if (fundSnapshotRepository == null || holdingRepository == null) {
-            log.warn(
-                    "[ReconciliationService] Geriye dönük tahmin için gerekli repository bağımlılıkları enjekte edilmemiş.");
+            log.warn("[ReconciliationService] Geriye dönük tahmin için repository bağımlılıkları eksik.");
             return null;
         }
 
         try {
-            // 1. "Point-in-Time" İlkesi: Hedef tarihte yürürlükte olan en güncel snapshot'ı
-            // bul (< targetDate)
             List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCodeAndDateBefore(
                     fund.getCode(), targetDate, PageRequest.of(0, 1));
             if (snapshots.isEmpty()) {
-                snapshots = fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(
-                        fund.getCode(), targetDate, PageRequest.of(0, 1));
-            }
-            if (snapshots.isEmpty()) {
-                log.info(
-                        "[ReconciliationService] Fon '{}': {} tarihi öncesinde snapshot bulunamadı (Look-ahead bias engellendi).",
+                log.info("[ReconciliationService] Fon '{}': {} tarihi öncesinde snapshot bulunamadı.",
                         fund.getCode(), targetDate);
                 return null;
             }
@@ -389,89 +380,119 @@ public class ReconciliationService {
                 return null;
             }
 
-            // 2. Önceki açık borsa iş gününü belirle (Pazartesi ise Cuma'ya, tatil ise
-            // tatil öncesine sarar)
             LocalDate previousTradingDate = targetDate.minusDays(1);
             while (previousTradingDate.getDayOfWeek() == DayOfWeek.SATURDAY
                     || previousTradingDate.getDayOfWeek() == DayOfWeek.SUNDAY
                     || (marketHolidayRepository != null
-                            && marketHolidayRepository.existsByHolidayDate(previousTradingDate))) {
+                            && marketHolidayRepository.existsByHolidayDateAndIsHalfDayFalse(previousTradingDate))) {
                 previousTradingDate = previousTradingDate.minusDays(1);
             }
             LocalDate previousDate = previousTradingDate;
             long calendarDays = Math.max(1, ChronoUnit.DAYS.between(previousDate, targetDate));
 
-            // 3. Fiyat Değişimlerini Çözümle: Tarihsel Fiyat Sağlayıcısı (Öncelikli) veya
-            // Canlı Servis (Sadece Bugün İse)
+            InstrumentClassificationService cls = classifier();
+            Set<String> tickersToFetch = new LinkedHashSet<>();
+            for (Holding h : holdings) {
+                if (h.getInstrument() == null || h.getInstrument().getTicker() == null) {
+                    continue;
+                }
+                String ticker = InstrumentClassificationService.normalizeSymbolKey(h.getInstrument().getTicker());
+                AssetClass assetClass = h.getInstrument().getAssetClass();
+                String title = h.getInstrument().getTitle();
+                if (cls.isNonTradableForEquityHistory(ticker, assetClass, title)) {
+                    continue;
+                }
+                tickersToFetch.add(ticker);
+                String underlying = cls.extractUnderlyingTicker(ticker, title);
+                if (underlying != null && !underlying.isBlank()) {
+                    tickersToFetch.add(underlying);
+                }
+            }
+            List<String> tickers = new ArrayList<>(tickersToFetch);
+
             Map<String, BigDecimal> tickerReturns = new HashMap<>();
-            List<String> tickers = holdings.stream()
-                    .map(h -> h.getInstrument() != null ? h.getInstrument().getTicker() : null)
-                    .filter(Objects::nonNull)
-                    .distinct()
-                    .toList();
-
-            boolean isToday = targetDate.equals(LocalDate.now());
-
             Map<String, BigDecimal> previousClosesMap = new HashMap<>();
+            boolean isToday = targetDate.equals(LocalDate.now(effectiveClock()));
+
             if (!isToday && historicalPriceProvider != null && !tickers.isEmpty()) {
-                // Geçmiş gün için: Tarihsel borsa kapanış serisini çek
                 Map<String, Map<LocalDate, BigDecimal>> historyMap = historicalPriceProvider.getHistoricalClosesBatch(
-                        tickers, targetDate.minusDays(10), targetDate);
+                        tickers, previousDate.minusDays(7), targetDate);
                 if (historyMap != null) {
                     for (String ticker : tickers) {
-                        Map<LocalDate, BigDecimal> history = historyMap.get(ticker.toUpperCase(Locale.ROOT));
+                        Map<LocalDate, BigDecimal> history = historyMap.get(ticker);
                         if (history != null && !history.isEmpty()) {
-                            BigDecimal pCurr = history.get(targetDate);
-                            if (pCurr == null) {
-                                pCurr = findLatestCloseOnOrBefore(history, targetDate);
-                            }
-                            BigDecimal pPrev = history.get(previousDate);
-                            if (pPrev == null) {
-                                pPrev = findLatestCloseOnOrBefore(history, previousDate);
-                            }
+                            BigDecimal pCurr = history.getOrDefault(targetDate, findLatestCloseOnOrBefore(history, targetDate));
+                            BigDecimal pPrev = history.getOrDefault(previousDate, findLatestCloseOnOrBefore(history, previousDate));
                             if (pPrev != null) {
-                                previousClosesMap.put(ticker.toUpperCase(Locale.ROOT), pPrev);
+                                previousClosesMap.put(ticker, pPrev);
                             }
                             if (pCurr != null && pPrev != null && pPrev.compareTo(BigDecimal.ZERO) > 0) {
                                 BigDecimal r = pCurr.subtract(pPrev).divide(pPrev, CALC_SCALE, RoundingMode.HALF_UP);
-                                tickerReturns.put(ticker.toUpperCase(Locale.ROOT), r);
+                                tickerReturns.put(ticker, r);
                             }
                         }
                     }
                 }
-            } else if (priceService != null && !tickers.isEmpty()) {
+            } else if (isToday && priceService != null && !tickers.isEmpty()) {
                 Map<String, MarketPriceDto> priceMap = priceService.getPrices(tickers);
                 if (priceMap != null) {
                     for (Map.Entry<String, MarketPriceDto> entry : priceMap.entrySet()) {
-                        if (entry.getValue() != null && entry.getValue().getDailyChangeRatio() != null) {
-                            tickerReturns.put(entry.getKey().toUpperCase(Locale.ROOT),
-                                    entry.getValue().getDailyChangeRatio());
+                        if (entry.getValue() != null) {
+                            String key = InstrumentClassificationService.normalizeSymbolKey(entry.getKey());
+                            if (entry.getValue().getDailyChangeRatio() != null) {
+                                tickerReturns.put(key, entry.getValue().getDailyChangeRatio());
+                            }
+                            BigDecimal prevClose = entry.getValue().getPreviousClose() != null
+                                    ? entry.getValue().getPreviousClose()
+                                    : entry.getValue().getCurrentPrice();
+                            if (prevClose != null && prevClose.compareTo(BigDecimal.ZERO) > 0) {
+                                previousClosesMap.put(key, prevClose);
+                            }
                         }
                     }
                 }
             }
 
-            // 4. Günlük Brüt Getiriyi Hesapla (Dinamik Ağırlık Kayması / Drifted Weights İle)
             Map<UUID, BigDecimal> effectiveWeightMap = (weightDriftService != null)
                     ? weightDriftService.getOrCalculateEffectiveWeights(snapshot, holdings, targetDate, previousClosesMap)
                     : Collections.emptyMap();
 
+            BigDecimal annualPolicyRate = effectivePolicyRate();
             BigDecimal grossReturn = BigDecimal.ZERO;
+            BigDecimal coveredWeightSum = BigDecimal.ZERO;
+            BigDecimal totalWeightSum = BigDecimal.ZERO;
+
             for (Holding h : holdings) {
                 String ticker = h.getInstrument() != null ? h.getInstrument().getTicker() : null;
+                String normalizedTicker = ticker != null ? InstrumentClassificationService.normalizeSymbolKey(ticker) : null;
+                String title = h.getInstrument() != null ? h.getInstrument().getTitle() : null;
+                AssetClass assetClass = h.getInstrument() != null ? h.getInstrument().getAssetClass() : AssetClass.EQUITY;
                 BigDecimal weight = effectiveWeightMap.getOrDefault(h.getId(),
                         h.getWeightRatio() != null ? h.getWeightRatio() : BigDecimal.ZERO);
                 boolean isShort = Boolean.TRUE.equals(h.getIsShort());
+                totalWeightSum = totalWeightSum.add(weight.abs());
 
                 BigDecimal r = BigDecimal.ZERO;
-                if (ticker != null && isDepositOrRepo(ticker)) {
-                    // Mevduat / Repo takvim günü tahakkuku (Hafta sonu 3 gün, tatilse tatil süresi
-                    // kadar faiz işler)
-                    BigDecimal annualRate = (defaultPolicyRate != null) ? defaultPolicyRate : new BigDecimal("0.4500");
-                    r = annualRate.multiply(BigDecimal.valueOf(calendarDays))
+                boolean covered = false;
+                if (cls.isMoneyMarketOrRepo(ticker, assetClass, title)) {
+                    r = annualPolicyRate.multiply(BigDecimal.valueOf(calendarDays))
                             .divide(BigDecimal.valueOf(365), CALC_SCALE, RoundingMode.HALF_UP);
-                } else if (ticker != null && tickerReturns.containsKey(ticker.toUpperCase(Locale.ROOT))) {
-                    r = tickerReturns.get(ticker.toUpperCase(Locale.ROOT));
+                    covered = true;
+                } else if (cls.isBond(ticker, assetClass, title)) {
+                    r = BigDecimal.ZERO;
+                } else if (normalizedTicker != null && tickerReturns.containsKey(normalizedTicker)) {
+                    r = tickerReturns.get(normalizedTicker);
+                    covered = true;
+                } else if (cls.isViopDerivative(ticker, assetClass, title)) {
+                    String underlying = cls.extractUnderlyingTicker(ticker, title);
+                    if (underlying != null && tickerReturns.containsKey(underlying)) {
+                        r = tickerReturns.get(underlying);
+                        covered = true;
+                    }
+                }
+
+                if (covered) {
+                    coveredWeightSum = coveredWeightSum.add(weight.abs());
                 }
 
                 if (isShort) {
@@ -480,7 +501,15 @@ public class ReconciliationService {
                 grossReturn = grossReturn.add(weight.multiply(r));
             }
 
-            // 5. Günlük Fon Giderini Takvim Günü Üzerinden Düş (Pazartesi 3 Günlük Gider)
+            if (!tickers.isEmpty() && totalWeightSum.compareTo(BigDecimal.ZERO) > 0) {
+                BigDecimal coverage = coveredWeightSum.divide(totalWeightSum, 4, RoundingMode.HALF_UP);
+                if (coverage.compareTo(new BigDecimal("0.5000")) < 0) {
+                    log.warn("[ReconciliationService] Fon '{}' {} tarihli yeniden kurgulama kapsamasi cok dusuk (%{}), mutabakat muhurlenmedi.",
+                            fund.getCode(), targetDate, coverage.multiply(BigDecimal.valueOf(100)));
+                    return null;
+                }
+            }
+
             BigDecimal annualFee = fund.getAnnualFeeRatio() != null ? fund.getAnnualFeeRatio() : BigDecimal.ZERO;
             BigDecimal feeForPeriod = annualFee.multiply(BigDecimal.valueOf(calendarDays))
                     .divide(BigDecimal.valueOf(365), CALC_SCALE, RoundingMode.HALF_UP);
@@ -488,27 +517,20 @@ public class ReconciliationService {
             return grossReturn.subtract(feeForPeriod).setScale(CALC_SCALE, RoundingMode.HALF_UP);
 
         } catch (Exception e) {
-            log.warn("[ReconciliationService] Geriye dönük tahmin üretilirken hata oluştu: {}", e.getMessage());
+            log.warn("[ReconciliationService] Geriye dönük tahmin hatası: {}", e.getMessage());
             return null;
         }
     }
 
     private BigDecimal findLatestCloseOnOrBefore(Map<LocalDate, BigDecimal> history, LocalDate date) {
-        if (history == null || date == null)
+        if (history == null || date == null) {
             return null;
+        }
         return history.entrySet().stream()
                 .filter(e -> !e.getKey().isAfter(date) && e.getValue() != null
                         && e.getValue().compareTo(BigDecimal.ZERO) > 0)
                 .max(Map.Entry.comparingByKey())
                 .map(Map.Entry::getValue)
                 .orElse(null);
-    }
-
-    private boolean isDepositOrRepo(String symbol) {
-        if (symbol == null)
-            return false;
-        String upper = symbol.toUpperCase(Locale.ROOT);
-        return upper.contains("REPO") || upper.contains("MEVDUAT") || upper.contains("FAIZ")
-                || upper.contains("TAKASBANK") || upper.contains("PPF");
     }
 }

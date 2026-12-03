@@ -22,6 +22,12 @@ class JwtServiceTest {
         assertTrue(jwtService.validateToken(token));
         assertEquals("adminUser", jwtService.extractUsername(token));
         assertEquals("ROLE_ADMIN", jwtService.extractRole(token));
+
+        var claimsOpt = jwtService.parseValidClaims(token);
+        assertTrue(claimsOpt.isPresent());
+        assertEquals("adminUser", claimsOpt.get().getSubject());
+        assertEquals("ROLE_ADMIN", claimsOpt.get().get("role"));
+        assertTrue(jwtService.parseValidClaims("invalid.jwt.token").isEmpty());
     }
 
     @Test

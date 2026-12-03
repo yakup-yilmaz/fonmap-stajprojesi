@@ -1,101 +1,97 @@
 package com.fonmap.infrastructure.parser.strategy;
 
 import com.fonmap.domain.enums.AssetClass;
+import com.fonmap.infrastructure.parser.context.NumberLocale;
+import com.fonmap.infrastructure.parser.context.PdfDocumentContext;
+import com.fonmap.infrastructure.parser.context.PdfDocumentExtractor;
 import com.fonmap.infrastructure.parser.dto.ParsedHoldingDto;
 import com.fonmap.infrastructure.parser.dto.ParsedPortfolioReportDto;
+import com.fonmap.infrastructure.parser.util.HoldingConsolidator;
 import com.fonmap.infrastructure.parser.util.PdfParsingUtils;
+import com.fonmap.infrastructure.parser.util.ReportDateExtractor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.pdfbox.Loader;
-import org.apache.pdfbox.pdmodel.PDDocument;
-import org.apache.pdfbox.text.PDFTextStripper;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * İş Portföy KAP PDF Rapor Ayrıştırıcısı (TTE ve İş Portföy Fonları).
- * 
- * =========================================================================================
- * 🎯 NE İŞE YARAR? (JUNIOR MÜHENDİS REHBERİ):
- * =========================================================================================
- * Bu sınıf; Türkiye'nin en büyük teknoloji fonlarından olan 'TTE' (İş Portföy BIST Teknoloji
- * Ağırlık Sınırlamalı Endeksi Hisse Senedi Fonu) ve İş Portföy Yönetimi A.Ş.'ye ait raporları
- * satır satır okuyan uzman Strateji sınıfımızdır.
- * 
- * 🔍 İŞ PORTFÖY FORMATININ EN BÜYÜK TUZAĞI (VE BİZİM ÇÖZÜMÜMÜZ):
- * İş Portföy, Tera ve Pardus'tan FARKLI OLARAK uluslararası İNGİLİZCE sayı formatı kullanır:
- * - Sayılarda virgül (,) binlik ayracıdır: "3,867,888,879.64"
- * - Sayılarda nokta (.) ondalık ayracıdır: "115.500000"
- * 
- * Eğer bu dosyayı normal Türkçe parser ile okusaydık 115 TL'lik hisse fiyatı 115 Milyon TL gibi
- * devasa yanlış bir sayıya dönüşürdü!
- * Bu sınıf tüm sayı ve yüzde dönüşümlerinde 'PdfParsingUtils.parseEnglishDecimal' metodunu
- * kullanarak bu finansal riski sıfıra indirir.
+ * Uzun Takasbank saklama numaraları ve İngilizce sayı formatı içeren İş Portföy KAP PDF'leri için ayrıştırıcı strateji.
  */
 @Component
+@Order(1)
 @Slf4j
 public class IsPortfoyPdfParser implements PdfParserStrategy {
 
-    private static final String STRATEGY_NAME = "IS_PORTFOY_STRATEGY";
+    public static final String STRATEGY_NAME = "IS_PORTFOY_STRATEGY";
 
-    private static final Pattern DATE_PATTERN = Pattern.compile("\\b(\\d{1,2}[./]\\d{1,2}[./]\\d{4})\\b");
-
+    private static final Pattern TAKASBANK_ID_PATTERN = Pattern.compile("\\b\\d{16,30}\\b");
+    private static final Pattern ENGLISH_THOUSANDS_PATTERN = Pattern.compile("\\d{1,3},\\d{3}\\.\\d{2}");
+    private static final Pattern ENGLISH_SIX_DECIMALS_PATTERN = Pattern.compile("\\b\\d+\\.\\d{6}\\b");
     private static final Pattern TNV_PATTERN = Pattern.compile(
-            "(?:FON\\s+(?:TOPLAM|PORTFÖY)\\s+DEĞERİ|PORTFÖY\\s+DEĞERİ|NET\\s+VARLIK\\s+DEĞERİ)\\s*[:=-]?\\s*([0-9.,]+)",
-            Pattern.CASE_INSENSITIVE
-    );
-
+            "(?:FON\\s+(?:TOPLAM|PORTF[OÖ]Y)\\s+DE[GĞ]ER[Iİ]|PORTF[OÖ]Y\\s+DE[GĞ]ER[Iİ]|NET\\s+VARLIK\\s+DE[GĞ]ER[Iİ])\\s*[:=-]?\\s*([0-9.,]+)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern UNIT_PRICE_PATTERN = Pattern.compile(
             "(?:AY\\s+SONU\\s+PAY\\s+F[İIıi]YAT[Iİıi]|PAY\\s+F[İIıi]YAT[Iİıi])\\s*(?:\\(TL\\))?\\s*[:=-]?\\s*([0-9.,]+)",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
-    );
-
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern SHARE_COUNT_PATTERN = Pattern.compile(
             "(?:KAT[İIıi]LMA\\s+PAY[İIıi]\\s+SAY[İIıi]S[İIıi]|PAY\\s+SAY[İIıi]S[İIıi])\\s*[:=-]?\\s*([0-9.,]+)",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
-    );
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern DATE_TOKEN_PATTERN = Pattern.compile("^\\d{1,2}[./-]\\d{1,2}[./-]\\d{2,4}$");
+    private static final Pattern LONG_INT_PATTERN = Pattern.compile("^\\d{7,}$");
+    private static final Pattern ENGLISH_NUMBER_TOKEN = Pattern.compile(
+            "^\\(?-?(?:[0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]+)?|[0-9]+(?:\\.[0-9]+)?)\\)?%?$");
 
     @Override
     public boolean supports(String fundCode, String managerName) {
-        if (fundCode != null) {
-            return "TTE".equalsIgnoreCase(fundCode.trim());
-        }
-        return false;
+        return fundCode != null && "TTE".equalsIgnoreCase(fundCode.trim());
     }
 
     @Override
     public int sniffScore(byte[] pdfContent, String textSample, boolean isLandscape) {
-        if (textSample == null) {
+        if (textSample == null || textSample.isBlank()) {
             return 0;
         }
-
-        // TTE ve özel İş Portföy şablonunun zorunlu imzası: 16-22 haneli Takasbank işlem/saklama kimlik numaralarıdır.
-        // Standart SPK şablonunu kullanan İş Portföy fonlarında (TI2 gibi) bu numaralar yer almaz!
-        boolean hasTakasbankIds = textSample.matches("(?s).*\\b\\d{16,22}\\b.*");
-        boolean isIsPortfoy = textSample.contains("İŞ PORTFÖY") || textSample.contains("IS PORTFOY");
-
-        if (!hasTakasbankIds) {
-            // Takasbank kimlikleri yoksa bu özel TTE şablonu değildir!
-            // TI2 gibi fonların standart SPK Landscape parser'a yönlenmesi için 0 döner.
+        String norm = PdfParsingUtils.normalizeTurkishAscii(textSample);
+        if (!TAKASBANK_ID_PATTERN.matcher(norm).find()) {
             return 0;
         }
-
-        int score = 80; // Takasbank IDs taban puanı
-
-        if (isIsPortfoy) {
-            score += 100;
+        int score = 90;
+        if (norm.contains("IS PORTFOY")) {
+            score += 80;
         }
-
-        // İngilizce Sayı ve Ondalık Düzeni (Virgül binlik, nokta ondalık örn: 1,234.56 veya 115.500000)
-        if (textSample.matches("(?s).*\\d{1,3},\\d{3}\\.\\d{2}.*") || textSample.matches("(?s).*\\b\\d+\\.\\d{6}\\b.*")) {
+        if (ENGLISH_THOUSANDS_PATTERN.matcher(norm).find() || ENGLISH_SIX_DECIMALS_PATTERN.matcher(norm).find()) {
             score += 50;
         }
+        return score;
+    }
 
+    @Override
+    public int sniffDocumentScore(PdfDocumentContext context) {
+        if (context == null || context.getSniffSample() == null) {
+            return 0;
+        }
+        String norm = context.getSniffSample();
+        if (!TAKASBANK_ID_PATTERN.matcher(norm).find()) {
+            return 0;
+        }
+        int score = 90;
+        if (norm.contains("IS PORTFOY")) {
+            score += 80;
+        }
+        if (context.getNumberLocale() == NumberLocale.ENGLISH
+                || ENGLISH_THOUSANDS_PATTERN.matcher(norm).find()
+                || ENGLISH_SIX_DECIMALS_PATTERN.matcher(norm).find()) {
+            score += 50;
+        }
         return score;
     }
 
@@ -106,87 +102,48 @@ public class IsPortfoyPdfParser implements PdfParserStrategy {
 
     @Override
     public ParsedPortfolioReportDto parse(byte[] pdfContent, String fundCode) throws Exception {
-        if (pdfContent == null || pdfContent.length == 0) {
-            throw new IllegalArgumentException("PDF içeriği boş olamaz: " + fundCode);
-        }
-
-        log.info("[IsPortfoyPdfParser] İş Portföy PDF ayrıştırma başlatılıyor: Fon='{}'", fundCode);
-
-        try (PDDocument document = Loader.loadPDF(pdfContent)) {
-            PDFTextStripper stripper = new PDFTextStripper();
-            stripper.setSortByPosition(true);
-
-            String fullText = stripper.getText(document);
-            String[] lines = fullText.split("\\r?\\n");
-
-            // 1. Üst Başlık Bilgileri
-            LocalDate reportDate = extractReportDate(lines);
-            BigDecimal totalNetAssetValue = extractTnv(lines);
-            BigDecimal stockRatio = extractRatio(lines, "HİSSE");
-            BigDecimal viopCashRatio = extractRatio(lines, "VİOP");
-            BigDecimal unitSharePrice = extractUnitPrice(lines);
-            BigDecimal totalShareCount = extractShareCount(lines);
-
-            // 2. Alt Varlıkları Çıkar (İngilizce sayı formatı duyarlı)
-            List<ParsedHoldingDto> holdings = extractHoldings(lines);
-
-            log.info("[IsPortfoyPdfParser] Ayrıştırma tamamlandı: Fon='{}', Tarih={}, TNV={}, PayFiyat={}, Toplam Varlık={}",
-                    fundCode, reportDate, totalNetAssetValue, unitSharePrice, holdings.size());
-
-            return ParsedPortfolioReportDto.builder()
-                    .fundCode(fundCode != null ? fundCode.toUpperCase() : "TTE")
-                    .reportDate(reportDate)
-                    .totalNetAssetValue(totalNetAssetValue)
-                    .stockRatio(stockRatio)
-                    .viopCashRatio(viopCashRatio)
-                    .unitSharePrice(unitSharePrice)
-                    .totalShareCount(totalShareCount)
-                    .holdings(holdings)
-                    .build();
-        } catch (IOException e) {
-            log.error("[IsPortfoyPdfParser] PDF okuma hatası: Fon='{}' -> {}", fundCode, e.getMessage(), e);
-            throw e;
-        }
+        PdfDocumentContext context = PdfDocumentExtractor.extract(pdfContent, null);
+        return parseDocument(context, fundCode);
     }
 
-    private LocalDate extractReportDate(String[] lines) {
-        // 1. İlk 10 satırda ay-yıl kontrolü (Örn: "A-2026", "Ağustos-2026")
-        for (int i = 0; i < Math.min(lines.length, 10); i++) {
-            LocalDate monthYearDate = PdfParsingUtils.parseMonthYear(lines[i]);
-            if (monthYearDate != null) {
-                return monthYearDate;
-            }
+    @Override
+    public ParsedPortfolioReportDto parseDocument(PdfDocumentContext context, String fundCode) {
+        if (context == null) {
+            throw new IllegalArgumentException("PDF icerigi bos olamaz: " + fundCode);
         }
 
-        for (int i = 0; i < Math.min(lines.length, 50); i++) {
-            String line = lines[i].toUpperCase();
-            if (line.contains("RAPOR TARİHİ") || line.contains("DÖNEM") || line.contains("TARİH:")) {
-                Matcher matcher = DATE_PATTERN.matcher(line);
-                if (matcher.find()) {
-                    LocalDate date = PdfParsingUtils.parseDate(matcher.group(1));
-                    if (date != null) {
-                        return date;
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < Math.min(lines.length, 30); i++) {
-            Matcher matcher = DATE_PATTERN.matcher(lines[i]);
-            if (matcher.find()) {
-                LocalDate date = PdfParsingUtils.parseDate(matcher.group(1));
-                if (date != null && date.getYear() >= 2020) {
-                    return date;
-                }
-            }
-        }
-        return null;
+        List<String> rawLines = context.getRawLines();
+        List<String> normLines = context.getNormalizedLines();
+
+        LocalDate reportDate = ReportDateExtractor.extract(context);
+        BigDecimal totalNetAssetValue = extractTnv(rawLines);
+        BigDecimal stockRatio = extractRatio(rawLines, normLines, "HISSE");
+        BigDecimal viopCashRatio = extractRatio(rawLines, normLines, "VIOP");
+        BigDecimal unitSharePrice = extractPatternValue(rawLines, UNIT_PRICE_PATTERN);
+        BigDecimal totalShareCount = extractPatternValue(rawLines, SHARE_COUNT_PATTERN);
+
+        List<ParsedHoldingDto> rawHoldings = extractHoldings(rawLines, normLines, totalNetAssetValue);
+        List<ParsedHoldingDto> holdings = HoldingConsolidator.consolidate(rawHoldings);
+
+        log.debug("[IsPortfoyPdfParser] Fon='{}', Tarih={}, TNV={}, Holding={}",
+                fundCode, reportDate, totalNetAssetValue, holdings.size());
+
+        return ParsedPortfolioReportDto.builder()
+                .fundCode(fundCode != null ? fundCode.toUpperCase(Locale.ROOT) : "TTE")
+                .reportDate(reportDate)
+                .totalNetAssetValue(totalNetAssetValue)
+                .stockRatio(stockRatio)
+                .viopCashRatio(viopCashRatio)
+                .unitSharePrice(unitSharePrice)
+                .totalShareCount(totalShareCount)
+                .holdings(holdings)
+                .build();
     }
 
-    private BigDecimal extractTnv(String[] lines) {
-        for (String line : lines) {
+    private BigDecimal extractTnv(List<String> rawLines) {
+        for (String line : rawLines) {
             Matcher matcher = TNV_PATTERN.matcher(line);
             if (matcher.find()) {
-                // İş Portföy TNV'si İngilizce formattadır (Örn: "3,867,888,879.64")
                 BigDecimal tnv = PdfParsingUtils.parseEnglishDecimal(matcher.group(1));
                 if (tnv.compareTo(BigDecimal.ZERO) > 0) {
                     return tnv;
@@ -196,15 +153,29 @@ public class IsPortfoyPdfParser implements PdfParserStrategy {
         return BigDecimal.ZERO;
     }
 
-    private BigDecimal extractRatio(String[] lines, String keyword) {
-        for (String line : lines) {
-            String upper = line.toUpperCase();
-            if (upper.contains(keyword) && (upper.contains("%") || upper.contains("."))) {
-                String[] tokens = upper.split("\\s+");
-                for (int i = tokens.length - 1; i >= 0; i--) {
-                    if (tokens[i].contains(".") || tokens[i].contains("%")) {
-                        BigDecimal ratio = PdfParsingUtils.parsePercentage(tokens[i], false);
-                        if (ratio.compareTo(BigDecimal.ZERO) > 0) {
+    private BigDecimal extractPatternValue(List<String> rawLines, Pattern pattern) {
+        for (String line : rawLines) {
+            Matcher matcher = pattern.matcher(line);
+            if (matcher.find()) {
+                BigDecimal val = PdfParsingUtils.parseEnglishDecimal(matcher.group(1));
+                if (val.compareTo(BigDecimal.ZERO) > 0) {
+                    return val;
+                }
+            }
+        }
+        return null;
+    }
+
+    private BigDecimal extractRatio(List<String> rawLines, List<String> normLines, String keyword) {
+        int limit = Math.min(rawLines.size(), 60);
+        for (int i = 0; i < limit; i++) {
+            String norm = normLines.get(i);
+            if (norm.contains(keyword) && (norm.contains("%") || rawLines.get(i).contains("."))) {
+                String[] tokens = rawLines.get(i).trim().split("\\s+");
+                for (int t = tokens.length - 1; t >= 0; t--) {
+                    if (tokens[t].contains(".") || tokens[t].contains("%")) {
+                        BigDecimal ratio = PdfParsingUtils.parsePercentage(tokens[t], false);
+                        if (ratio.compareTo(BigDecimal.ZERO) > 0 && ratio.compareTo(BigDecimal.valueOf(2)) <= 0) {
                             return ratio;
                         }
                     }
@@ -214,113 +185,105 @@ public class IsPortfoyPdfParser implements PdfParserStrategy {
         return BigDecimal.ZERO;
     }
 
-    private BigDecimal extractUnitPrice(String[] lines) {
-        for (String line : lines) {
-            Matcher matcher = UNIT_PRICE_PATTERN.matcher(line);
-            if (matcher.find()) {
-                BigDecimal price = PdfParsingUtils.parseEnglishDecimal(matcher.group(1));
-                if (price.compareTo(BigDecimal.ZERO) > 0) {
-                    return price;
-                }
-            }
-        }
-        return null;
-    }
-
-    private BigDecimal extractShareCount(String[] lines) {
-        for (String line : lines) {
-            Matcher matcher = SHARE_COUNT_PATTERN.matcher(line);
-            if (matcher.find()) {
-                BigDecimal count = PdfParsingUtils.parseEnglishDecimal(matcher.group(1));
-                if (count.compareTo(BigDecimal.ZERO) > 0) {
-                    return count;
-                }
-            }
-        }
-        return null;
-    }
-
-    private List<ParsedHoldingDto> extractHoldings(String[] lines) {
+    private List<ParsedHoldingDto> extractHoldings(List<String> rawLines, List<String> normLines, BigDecimal tnv) {
         List<ParsedHoldingDto> results = new ArrayList<>();
         AssetClass currentSection = AssetClass.EQUITY;
+        boolean inShortSubsection = false;
         boolean inHoldingsTable = false;
 
-        for (int i = 0; i < lines.length; i++) {
-            String trimmed = lines[i].trim();
+        for (int i = 0; i < rawLines.size(); i++) {
+            String trimmed = rawLines.get(i).trim();
             if (trimmed.isBlank()) {
                 continue;
             }
+            String norm = normLines.get(i);
 
-            String upper = trimmed.toUpperCase();
-
-            // Portföy tablosu başlangıcı kontrolü (I ve II. bölümlerdeki özet verileri atlamak için)
-            if (upper.contains("PORTFÖY DEĞERİ TABLOSU") || upper.contains("PORTFÖY DAĞILIMI")) {
+            if (norm.contains("PORTFOY DEGERI TABLOSU") || norm.contains("PORTFOY DAGILIMI")) {
                 inHoldingsTable = true;
                 continue;
             }
-
             if (!inHoldingsTable) {
                 continue;
             }
 
-            // Tablo bitişi kontrolü: IV-FON TOPLAM DEĞERİ veya Ödünç Pay tablosu başladığında detaylar biter!
-            if (upper.contains("FON TOPLAM DEĞERİ")
-                    || upper.contains("FON PORTFÖY DEĞERİ:")
-                    || upper.contains("IV-FON")
-                    || upper.contains("IV - FON")
-                    || upper.contains("IV. FON")
-                    || upper.contains("ÖDÜNÇ PAY")
-                    || upper.contains("ÖDÜNÇ İŞLEMLERİ")) {
-                inHoldingsTable = false;
+            if (norm.contains("FON TOPLAM DEGERI")
+                    || norm.contains("FON PORTFOY DEGERI:")
+                    || norm.contains("IV-FON")
+                    || norm.contains("IV - FON")
+                    || norm.contains("IV. FON")
+                    || norm.contains("ODUNC PAY")
+                    || norm.contains("ODUNC ISLEMLERI")) {
                 break;
             }
 
-            // Bölüm tespiti
-            if (upper.contains("PAYLAR") || upper.contains("HİSSE SENET")) {
-                currentSection = AssetClass.EQUITY;
-                continue;
-            } else if (upper.contains("TÜREV") || upper.contains("VİOP")) {
-                currentSection = AssetClass.VIOP;
-                continue;
-            } else if (upper.contains("TERS REPO") || upper.contains("PARA PİYASASI")) {
-                currentSection = AssetClass.DEPOSIT;
-                continue;
-            } else if (upper.contains("TAHVİL") || upper.contains("BONO")) {
-                currentSection = AssetClass.BOND;
-                continue;
-            } else if (upper.contains("FON KATILMA")) {
-                currentSection = AssetClass.FUND;
+            if (isHeaderOrSummaryLine(norm)) {
                 continue;
             }
 
-            if (isHeaderOrSummaryLine(upper)) {
-                continue;
+            boolean hasMonetaryData = countMonetaryTokens(trimmed) >= 2;
+            if (!hasMonetaryData) {
+                if (norm.contains("PAYLAR") || norm.contains("HISSE SENET")) {
+                    currentSection = AssetClass.EQUITY;
+                    inShortSubsection = false;
+                    continue;
+                } else if (norm.contains("TUREV") || norm.contains("VIOP")) {
+                    currentSection = AssetClass.VIOP;
+                    inShortSubsection = norm.contains("KISA") || norm.contains("SHORT");
+                    continue;
+                } else if (norm.contains("TERS REPO") || norm.contains("PARA PIYASASI") || norm.contains("TAKASBANK")) {
+                    currentSection = AssetClass.DEPOSIT;
+                    inShortSubsection = false;
+                    continue;
+                } else if (norm.contains("TAHVIL") || norm.contains("BONO")) {
+                    currentSection = AssetClass.BOND;
+                    inShortSubsection = false;
+                    continue;
+                } else if (norm.contains("FON KATILMA")) {
+                    currentSection = AssetClass.FUND;
+                    inShortSubsection = false;
+                    continue;
+                } else if (currentSection == AssetClass.VIOP && (norm.equals("KISA") || norm.startsWith("KISA ") || norm.contains("SHORT"))) {
+                    inShortSubsection = true;
+                    continue;
+                } else if (currentSection == AssetClass.VIOP && (norm.equals("UZUN") || norm.startsWith("UZUN ") || norm.contains("LONG"))) {
+                    inShortSubsection = false;
+                    continue;
+                }
             }
 
-            ParsedHoldingDto holding = parseLine(lines, i, currentSection);
-            if (holding != null && holding.getWeightRatio() != null && holding.getWeightRatio().compareTo(BigDecimal.ZERO) != 0) {
+            ParsedHoldingDto holding = parseLine(rawLines, normLines, i, currentSection, inShortSubsection, tnv);
+            if (holding != null) {
                 results.add(holding);
             }
         }
-
         return results;
     }
 
-    private ParsedHoldingDto parseLine(String[] lines, int currentIndex, AssetClass sectionHint) {
-        String line = lines[currentIndex].trim();
+    private ParsedHoldingDto parseLine(List<String> rawLines, List<String> normLines, int currentIndex,
+                                       AssetClass sectionHint, boolean inShortSubsection, BigDecimal tnv) {
+        String line = rawLines.get(currentIndex).trim();
+        String normLine = normLines.get(currentIndex);
         String[] tokens = line.split("\\s+");
         if (tokens.length < 4) {
             return null;
         }
 
+        String tickerCandidate = resolveTicker(tokens[0], normLine);
+        if (tickerCandidate == null) {
+            return null;
+        }
+
         Optional<String> isinOpt = PdfParsingUtils.extractIsin(line);
         if (isinOpt.isEmpty()) {
-            for (int k = 1; k <= 4 && currentIndex + k < lines.length; k++) {
-                String nextLine = lines[currentIndex + k];
-                if (nextLine.contains("TL") || nextLine.startsWith("TOPLAM") || nextLine.contains("PORTFÖY")) {
+            for (int k = 1; k <= 10 && currentIndex + k < rawLines.size(); k++) {
+                String nextNorm = normLines.get(currentIndex + k);
+                if (nextNorm.startsWith("TOPLAM") || nextNorm.contains("PORTFOY") || nextNorm.contains("GRUP TOPLAM")) {
                     break;
                 }
-                Optional<String> lookaheadIsin = PdfParsingUtils.extractIsin(nextLine);
+                if (k > 1 && looksLikeNewHoldingRow(rawLines.get(currentIndex + k))) {
+                    break;
+                }
+                Optional<String> lookaheadIsin = PdfParsingUtils.extractIsin(rawLines.get(currentIndex + k));
                 if (lookaheadIsin.isPresent()) {
                     isinOpt = lookaheadIsin;
                     break;
@@ -329,120 +292,154 @@ public class IsPortfoyPdfParser implements PdfParserStrategy {
         }
         String isinCode = isinOpt.orElse(null);
 
-        String tickerCandidate = tokens[0].replaceAll("[^A-Z0-9_]", "").trim();
-        if (tickerCandidate.length() < 2 || tickerCandidate.matches("^\\d+$")) {
+        List<NumberToken> numTokens = extractEnglishNumberTokens(tokens);
+        if (numTokens.isEmpty()) {
             return null;
         }
 
-        if (tickerCandidate.equals("VADEY") || tickerCandidate.equals("VADEYE") || tickerCandidate.equals("NOMINAL")
-                || tickerCandidate.equals("MENKUL") || tickerCandidate.equals("HISSE") || tickerCandidate.equals("GRUP")
-                || tickerCandidate.equals("ALCATEL") || tickerCandidate.equals("FON") || tickerCandidate.equals("BORCLAR")
-                || tickerCandidate.equals("EBORLAR") || tickerCandidate.equals("ALACAKLAR") || tickerCandidate.equals("CALACAKLAR")
-                || tickerCandidate.equals("TOPLAM") || tickerCandidate.equals("GENEL")) {
-            return null;
-        }
-
-        // Sondan başa doğru geçerli bir portföy ağırlığı (0 < |w| <= 1.0 yani en fazla %100) ara.
-        // Borsa ref kodları veya milyonluk TL tutarlarının ağırlık sanılmasını önler.
-        BigDecimal weightRatio = BigDecimal.ZERO;
-        for (int k = tokens.length - 1; k >= Math.max(0, tokens.length - 4); k--) {
-            BigDecimal candidate = PdfParsingUtils.parsePercentage(tokens[k], false);
-            if (candidate.compareTo(BigDecimal.ZERO) != 0 && candidate.abs().compareTo(BigDecimal.ONE) <= 0) {
-                weightRatio = candidate;
+        // Sağdan sola sondaki yüzde sütunları (GRUP%, FPD%, FTD%); en sağdaki FTD% olarak alınır.
+        int weightTokenPos = -1;
+        BigDecimal parsedWeight = null;
+        for (int idx = numTokens.size() - 1; idx >= Math.max(0, numTokens.size() - 3); idx--) {
+            NumberToken nt = numTokens.get(idx);
+            if (nt.value.abs().compareTo(BigDecimal.valueOf(100)) <= 0) {
+                weightTokenPos = idx;
+                parsedWeight = nt.value.divide(BigDecimal.valueOf(100), 6, RoundingMode.HALF_UP);
                 break;
             }
         }
 
-        if (weightRatio.compareTo(BigDecimal.ZERO) == 0) {
-            return null;
-        }
-
-        // Sayıları İngilizce formata göre çek
-        List<BigDecimal> numbers = extractNumbersFromTokens(tokens);
-
-        BigDecimal nominalAmount = BigDecimal.ZERO;
-        BigDecimal unitCost = BigDecimal.ZERO;
-        BigDecimal reportPrice = BigDecimal.ZERO;
-        BigDecimal totalValue = BigDecimal.ZERO;
-
-        if (numbers.size() >= 4) {
-            nominalAmount = numbers.get(0);
-            unitCost = numbers.get(1);
-            reportPrice = numbers.get(2);
-            totalValue = numbers.get(3);
-        } else if (numbers.size() >= 2) {
-            nominalAmount = numbers.get(0);
-            totalValue = numbers.get(numbers.size() - 1);
-            if (nominalAmount.compareTo(BigDecimal.ZERO) > 0 && reportPrice.compareTo(BigDecimal.ZERO) == 0) {
-                reportPrice = totalValue.divide(nominalAmount, 6, java.math.RoundingMode.HALF_UP);
-            }
-        }
-
-        // Değeri ve adedi 0 olan satırlar (taşan başlıklar / dipnotlar) varlık değildir
-        if (nominalAmount.compareTo(BigDecimal.ZERO) <= 0 && totalValue.compareTo(BigDecimal.ZERO) <= 0) {
-            return null;
-        }
-
-        boolean isShort = nominalAmount.compareTo(BigDecimal.ZERO) < 0
-                || PdfParsingUtils.isNegativeOrParenthesized(tokens[1]);
-
-        if (nominalAmount.compareTo(BigDecimal.ZERO) < 0) {
-            nominalAmount = nominalAmount.abs();
-            isShort = true;
-        }
-
-        return ParsedHoldingDto.builder()
-                .ticker(tickerCandidate)
-                .securityName(PdfParsingUtils.cleanSecurityName(line))
-                .isinCode(isinCode)
-                .nominalAmount(nominalAmount)
-                .unitCost(unitCost)
-                .reportPrice(reportPrice)
-                .totalValue(totalValue)
-                .weightRatio(weightRatio)
-                .isShort(isShort)
-                .assetClassHint(sectionHint)
-                .build();
-    }
-
-    private List<BigDecimal> extractNumbersFromTokens(String[] tokens) {
-        List<BigDecimal> numbers = new ArrayList<>();
-        for (String token : tokens) {
-            if (token.matches("^[0-9]{7,}$")) {
-                continue;
-            }
-            // İngilizce sayı deseni (virgül binlik, nokta ondalık)
-            if (token.matches("^-?[0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]+)?$") || token.matches("^-?[0-9]+(?:\\.[0-9]+)?$")) {
-                BigDecimal val = PdfParsingUtils.parseEnglishDecimal(token);
-                if (val.compareTo(BigDecimal.ZERO) != 0) {
-                    numbers.add(val);
+        // Yüzde sütunlarının hemen solundaki totalValue sütununu bulmak için sondaki yüzdeler atlanır.
+        int firstTrailingPctPos = weightTokenPos;
+        if (weightTokenPos >= 0) {
+            int skipped = 0;
+            for (int idx = weightTokenPos - 1; idx >= 0 && skipped < 2; idx--) {
+                NumberToken prev = numTokens.get(idx);
+                if (prev.value.abs().compareTo(BigDecimal.valueOf(100)) <= 0 && prev.decimalPlaces <= 2) {
+                    firstTrailingPctPos = idx;
+                    skipped++;
+                } else {
+                    break;
                 }
             }
         }
-        return numbers;
+
+        int valueEndExclusive = firstTrailingPctPos > 0 ? firstTrailingPctPos : numTokens.size();
+        BigDecimal totalValue = valueEndExclusive > 0 ? numTokens.get(valueEndExclusive - 1).value : BigDecimal.ZERO;
+        BigDecimal nominalAmount = valueEndExclusive >= 2 ? numTokens.get(0).value : BigDecimal.ZERO;
+        BigDecimal unitCost = valueEndExclusive >= 4 ? numTokens.get(1).value : BigDecimal.ZERO;
+        BigDecimal reportPrice = valueEndExclusive >= 4 ? numTokens.get(2).value : BigDecimal.ZERO;
+
+        if (nominalAmount.compareTo(BigDecimal.ZERO) != 0 && reportPrice.compareTo(BigDecimal.ZERO) == 0
+                && totalValue.compareTo(BigDecimal.ZERO) != 0) {
+            reportPrice = totalValue.abs().divide(nominalAmount.abs(), 6, RoundingMode.HALF_UP);
+        }
+
+        if (tnv != null && tnv.compareTo(BigDecimal.ZERO) > 0 && totalValue.compareTo(BigDecimal.ZERO) != 0) {
+            BigDecimal theoretical = totalValue.divide(tnv, 6, RoundingMode.HALF_UP);
+            if (parsedWeight == null || parsedWeight.compareTo(BigDecimal.ZERO) == 0
+                    || parsedWeight.subtract(theoretical).abs().compareTo(new BigDecimal("0.05")) > 0) {
+                parsedWeight = theoretical;
+            }
+        }
+
+        if (parsedWeight == null || (parsedWeight.compareTo(BigDecimal.ZERO) == 0 && totalValue.compareTo(BigDecimal.ZERO) == 0)) {
+            return null;
+        }
+
+        boolean isShort = inShortSubsection
+                || nominalAmount.compareTo(BigDecimal.ZERO) < 0
+                || totalValue.compareTo(BigDecimal.ZERO) < 0
+                || parsedWeight.compareTo(BigDecimal.ZERO) < 0;
+
+        AssetClass effectiveClass = classifyAsset(sectionHint, tickerCandidate, isinCode, normLine);
+        String securityName = HoldingConsolidator.cleanExtractedSecurityName(line, tickerCandidate, isinCode);
+
+        return ParsedHoldingDto.builder()
+                .ticker(tickerCandidate)
+                .securityName(securityName)
+                .isinCode(isinCode)
+                .nominalAmount(nominalAmount)
+                .unitCost(unitCost)
+                .reportPrice(reportPrice.abs())
+                .totalValue(totalValue)
+                .weightRatio(parsedWeight)
+                .isShort(isShort)
+                .assetClassHint(effectiveClass)
+                .build();
     }
 
-    private boolean isHeaderOrSummaryLine(String line) {
-        String clean = line.toUpperCase(Locale.ROOT)
-                .replace('\u00A0', ' ')
-                .replaceAll("\\s+", " ")
-                .replace("İ", "I").replace("ı", "I")
-                .replace("Ğ", "G").replace("ğ", "G")
-                .replace("Ü", "U").replace("ü", "U")
-                .replace("Ş", "S").replace("ş", "S")
-                .replace("Ö", "O").replace("ö", "O")
-                .replace("Ç", "C").replace("ç", "C");
+    private String resolveTicker(String firstToken, String normLine) {
+        if (normLine.contains("VIOP") && (normLine.contains("TEMINAT") || normLine.contains("NAKIT"))) {
+            return "VIOP_TEMINAT";
+        }
+        String raw = firstToken.trim().toUpperCase(Locale.ROOT).replaceAll("\\.E$", "");
+        String candidate = raw.replaceAll("[^A-Z0-9_]", "");
+        if (candidate.length() < 2 || candidate.matches("^\\d+$") || HoldingConsolidator.INVALID_TICKERS.contains(candidate)) {
+            return null;
+        }
+        return candidate;
+    }
 
-        return clean.startsWith("MENKUL KIYMET")
-                || clean.contains("TOPLAM")
-                || clean.contains("GRUP TOPLAM")
-                || clean.contains("GENEL TOPLAM")
-                || clean.contains("FON PORTFOY")
-                || clean.contains("FON TOPLAM")
-                || clean.contains("BIRIM ALIS")
-                || clean.contains("RAYIC DEGER")
-                || clean.contains("HAZIR DEGER")
-                || clean.contains("ALACAKLAR")
-                || clean.contains("BORCLAR");
+    private AssetClass classifyAsset(AssetClass sectionHint, String ticker, String isinCode, String normLine) {
+        if (normLine.contains("TEMINAT") || normLine.contains("TAKASBANK")
+                || normLine.contains("TERS REPO") || normLine.contains("T.REPO") || "VIOP_TEMINAT".equals(ticker)) {
+            return AssetClass.DEPOSIT;
+        }
+        if (ticker.startsWith("F_") || normLine.contains("VIOP")) {
+            return AssetClass.VIOP;
+        }
+        if (ticker.startsWith("TRT") || (isinCode != null && isinCode.startsWith("TRT"))) {
+            return sectionHint == AssetClass.DEPOSIT ? AssetClass.DEPOSIT : AssetClass.BOND;
+        }
+        return sectionHint;
+    }
+
+    private List<NumberToken> extractEnglishNumberTokens(String[] tokens) {
+        List<NumberToken> result = new ArrayList<>();
+        for (String token : tokens) {
+            if (LONG_INT_PATTERN.matcher(token).matches() || DATE_TOKEN_PATTERN.matcher(token).matches()) {
+                continue;
+            }
+            if (ENGLISH_NUMBER_TOKEN.matcher(token).matches()) {
+                BigDecimal val = PdfParsingUtils.parseEnglishDecimal(token);
+                int dotIdx = token.lastIndexOf('.');
+                int decimals = dotIdx >= 0 ? token.replaceAll("[^0-9.]", "").length() - token.replaceAll("[^0-9.]", "").lastIndexOf('.') - 1 : 0;
+                result.add(new NumberToken(val, Math.max(0, decimals)));
+            }
+        }
+        return result;
+    }
+
+    private int countMonetaryTokens(String line) {
+        int count = 0;
+        for (String token : line.split("\\s+")) {
+            if (!LONG_INT_PATTERN.matcher(token).matches()
+                    && !DATE_TOKEN_PATTERN.matcher(token).matches()
+                    && ENGLISH_NUMBER_TOKEN.matcher(token).matches()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean looksLikeNewHoldingRow(String line) {
+        String[] tokens = line.trim().split("\\s+");
+        return tokens.length >= 4 && countMonetaryTokens(line) >= 3;
+    }
+
+    private boolean isHeaderOrSummaryLine(String norm) {
+        return norm.startsWith("MENKUL KIYMET")
+                || norm.contains("TOPLAM")
+                || norm.contains("FON PORTFOY")
+                || norm.contains("FON TOPLAM")
+                || norm.contains("BIRIM ALIS")
+                || norm.contains("RAYIC DEGER")
+                || norm.contains("HAZIR DEGER")
+                || norm.contains("ALACAKLAR")
+                || norm.contains("BORCLAR");
+    }
+
+    private record NumberToken(BigDecimal value, int decimalPlaces) {
     }
 }

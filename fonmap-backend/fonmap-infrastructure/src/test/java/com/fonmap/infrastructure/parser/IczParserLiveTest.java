@@ -2,9 +2,10 @@ package com.fonmap.infrastructure.parser;
 
 import com.fonmap.infrastructure.parser.dto.ParsedHoldingDto;
 import com.fonmap.infrastructure.parser.dto.ParsedPortfolioReportDto;
-import com.fonmap.infrastructure.parser.strategy.TeraPdfParser;
+import com.fonmap.infrastructure.parser.strategy.SpkLandscapePdfParser;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
@@ -15,6 +16,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@Tag("integration")
 @Disabled("Canlı KAP HTTP bağlantısı gerektiren yerel geliştirme testi - CI ortamında çalıştırılmaz")
 public class IczParserLiveTest {
 
@@ -67,22 +69,18 @@ public class IczParserLiveTest {
 
         System.out.printf("%n=== TOPLAM AĞIRLIK: %%%.4f ===%n", totalWeight.doubleValue() * 100);
 
-        // Sanity Check kontrolleri
         assertTrue(result.getHoldings().size() >= 5, "En az 5 hisse senedi bulunmalı");
         assertNotNull(result.getTotalNetAssetValue(), "Toplam portföy değeri bulunmalı");
         assertTrue(result.getTotalNetAssetValue().compareTo(BigDecimal.ZERO) > 0, "Toplam değer pozitif olmalı");
 
-        // Content Sniffing Doğrulaması: Bilinmeyen fon kodu ve boş yönetici ile factory testi
         com.fonmap.infrastructure.parser.strategy.SpkLandscapePdfParser landscapeParser = new com.fonmap.infrastructure.parser.strategy.SpkLandscapePdfParser();
         com.fonmap.infrastructure.parser.factory.PdfParserFactory factory = new com.fonmap.infrastructure.parser.factory.PdfParserFactory(
                 java.util.List.of(
                         landscapeParser,
                         new com.fonmap.infrastructure.parser.strategy.IsPortfoyPdfParser(),
-                        new com.fonmap.infrastructure.parser.strategy.PardusPdfParser(),
                         new com.fonmap.infrastructure.parser.strategy.AtlasPdfParser()
                 )
         );
-        // Bilinmeyen yeni bir fon gibi sorgula (Yönetici yok, fon kodu listede yok):
         com.fonmap.infrastructure.parser.strategy.PdfParserStrategy sniffedStrategy = factory.getParser("BILINMEYEN_FON", null, pdfBytes);
         assertNotNull(sniffedStrategy, "Content sniffing bir strateji seçmeli");
         assertEquals("SPK_LANDSCAPE_STRATEGY", sniffedStrategy.getStrategyName(), "Standart SPK yatay formatı koklanarak seçilmeli");

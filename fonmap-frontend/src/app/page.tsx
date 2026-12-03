@@ -3,92 +3,107 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import {
-  TrendingUp,
   Activity,
-  ShieldCheck,
-  Cpu,
-  Layers,
-  FileText,
-  BarChart3,
   ArrowRight,
   Sparkles,
   Calculator,
-  RefreshCw,
-  Sliders,
-  CheckCircle2,
 } from 'lucide-react';
-import { fetchLatestEstimates } from '@/lib/api';
+import { fetchLatestEstimates, isMarketOpen } from '@/lib/api';
 import { EstimateResult } from '@/types/fonmap';
 import FormulaDisplay from '@/components/FormulaDisplay';
 
 export default function LandingPage() {
   const [estimates, setEstimates] = useState<EstimateResult[]>([]);
+  const [hasLoaded, setHasLoaded] = useState<boolean>(false);
+  const [loadFailed, setLoadFailed] = useState<boolean>(false);
   const [activeFormulaTab, setActiveFormulaTab] = useState<number>(0);
 
   useEffect(() => {
+    let isCancelled = false;
+
     const loadEstimates = () => {
       fetchLatestEstimates()
         .then((data) => {
-          if (data && data.length > 0) setEstimates(data);
+          if (isCancelled) return;
+          setEstimates(Array.isArray(data) ? data : []);
+          setLoadFailed(false);
+          setHasLoaded(true);
         })
-        .catch((err) => console.warn('Canlı tahminler alınamadı:', err));
+        .catch((err) => {
+          console.warn('Canlı tahminler alınamadı:', err);
+          if (isCancelled) return;
+          setLoadFailed(true);
+          setHasLoaded(true);
+        });
     };
+
+    // Sayfa açılışında seans durumundan bağımsız bir kez veri çek
     loadEstimates();
-    const interval = setInterval(loadEstimates, 30000);
-    return () => clearInterval(interval);
+
+    // Yalnızca BIST seansı açıkken 30 saniyede bir canlı yenile
+    const interval = setInterval(() => {
+      if (isMarketOpen()) {
+        loadEstimates();
+      }
+    }, 30000);
+
+    return () => {
+      isCancelled = true;
+      clearInterval(interval);
+    };
   }, []);
+
+  const validCoverages = estimates
+    .map((f) => f.coverageRatio)
+    .filter((c): c is number => typeof c === 'number' && Number.isFinite(c));
+
+  const heroFundCount =
+    hasLoaded && !loadFailed ? `${estimates.length} Fon` : '—';
+
+  const heroAvgCoverage =
+    hasLoaded && !loadFailed && validCoverages.length > 0
+      ? `%${(
+          (validCoverages.reduce((sum, ratio) => sum + ratio, 0) /
+            validCoverages.length) *
+          100
+        ).toFixed(1)}`
+      : '—';
 
   const formulas = [
     {
       id: 0,
       title: '1. Seans İçi Net Tahmini Getiri',
       desc: 'BIST tahtasındaki tüm varlıkların anlık getirileri, sabah hesaplanan güncel ağırlıklarıyla çarpılır ve yıllık yönetim ücretinin güne düşen payı tek seferde düşülür.',
-      latex: 'R_{fon}(t) = \\sum_{i=1}^{N} \\left( w_i(t) \\times r_i(t) \\right) - \\frac{\\text{Yıllık Gider}}{252}',
-      detail:
-        'w_i(t): Varlığın seans başında sabitlenen güncel ağırlığı, r_i(t): Dünkü kapanışa göre anlık borsa getirisi, 252: Yıllık borsa iş günü sayısı.',
     },
     {
       id: 1,
       title: '2. Ağırlık Kayması (Weight Drift)',
       desc: 'KAP raporu ayda 1 kez yayımlanır; aradan geçen günlerde yükselen hissenin portföydeki payı kendiliğinden büyür. Seans başlamadan önce dün akşamki kapanışlara göre ağırlıklar güncellenir.',
-      latex: 'w_i(t) = \\frac{w_i(t_0) \\times \\frac{P_i(t-1)}{P_i(t_0)}}{\\sum_{j} \\left[ w_j(t_0) \\times \\frac{P_j(t-1)}{P_j(t_0)} \\right]}',
-      detail:
-        'P_i(t_0): Rapor tarihindeki referans fiyat, P_i(t-1): Dün akşamki borsa kapanış fiyatı. Paydada toplam 1.0000 (tam %100) olarak normalize edilir.',
     },
     {
       id: 2,
       title: '3. Kapsama Oranı & Güven Skoru',
       desc: 'Portföyün toplam büyüklüğünün yüzde kaçının anlık canlı piyasa fiyatına ulaşılabildiğini ölçer. %85 ve üzeri YÜKSEK GÜVEN kabul edilir.',
-      latex: '\\text{Kapsama Oranı} = \\frac{\\sum_{i \\in \\text{Canlı Fiyat}} w_i}{\\sum_{j \\in \\text{Tüm Varlıklar}} w_j} \\times 100',
-      detail:
-        'Kapsama ≥ %85 ➔ 🟢 YÜKSEK, %70 - %85 ➔ 🟡 ORTA (Bono/Repo sabit faizle yürütülür), < %70 ➔ 🔴 DÜŞÜK GÜVEN.',
     },
     {
       id: 3,
       title: '4. Ekonometrik Hata Doğrulama (MAE & RMSE)',
       desc: 'Seans sonundaki model tahmini ile gece 23:00\'te TEFAS\'ın açıkladığı resmi kapanış fiyatı arasındaki hata puanı geriye dönük 60 iş günü boyunca denetlenir.',
-      latex: '\\text{MAE} = \\frac{1}{N} \\sum_{k=1}^{N} |R_{tahmin} - R_{TEFAS}|, \\quad \\text{RMSE} = \\sqrt{\\frac{1}{N} \\sum_{k=1}^{N} (R_{tahmin} - R_{TEFAS})^2}',
-      detail:
-        'Hisse fonlarında MAE ≤ %0.20 (20 bps) kusursuz kabul edilir. Modelimiz THF fonunda 16 günün 9\'unu kusursuz tamamlamıştır.',
     },
   ];
 
   return (
     <div className="flex flex-col min-h-screen">
-      {/* 1. HERO BÖLÜMÜ */}
       <section className="relative overflow-hidden pt-20 pb-28 md:pt-28 md:pb-36 border-b border-slate-800/80 bg-gradient-to-b from-slate-950 via-[#0a0f1d] to-[#080c14]">
-        {/* Arka Plan Glow Işıkları */}
         <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[350px] bg-emerald-500/10 blur-[130px] rounded-full pointer-events-none" />
         <div className="absolute top-1/3 right-10 w-[450px] h-[300px] bg-indigo-500/10 blur-[120px] rounded-full pointer-events-none" />
 
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 relative z-10 text-center">
-          {/* Üst Rozet */}
           <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-4 py-1.5 text-xs font-semibold text-emerald-400 mb-8 backdrop-blur-md">
             <Sparkles className="h-3.5 w-3.5" />
             <span>FONMAP v1.0 — Yeni Nesil Fon Analitiği</span>
           </div>
 
-          {/* Ana Başlık */}
           <h1 className="text-4xl sm:text-6xl lg:text-7xl font-black tracking-tight text-white max-w-5xl mx-auto leading-[1.1]">
             Yatırım Fonlarında Gün İçi Belirsizliğe{' '}
             <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 via-teal-300 to-indigo-400">
@@ -96,14 +111,12 @@ export default function LandingPage() {
             </span>
           </h1>
 
-          {/* Alt Açıklama */}
           <p className="mt-6 text-base sm:text-xl text-slate-300 max-w-3xl mx-auto font-normal leading-relaxed">
             KAP resmi portföy dağılım raporlarını yapay zeka ile ayrıştırıyor, Borsa
             İstanbul seans içi canlı fiyatlarıyla fonların getirisini anlık olarak
             ekranınıza getiriyoruz.
           </p>
 
-          {/* CTA Butonları */}
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
             <Link
               href="/dashboard"
@@ -123,14 +136,17 @@ export default function LandingPage() {
             </a>
           </div>
 
-          {/* Özet Metrikler */}
           <div className="mt-16 grid grid-cols-1 sm:grid-cols-3 gap-6 max-w-3xl mx-auto pt-8 border-t border-slate-800/80">
             <div>
-              <p className="text-2xl sm:text-3xl font-mono font-black text-white">7+ Fon</p>
+              <p className="text-2xl sm:text-3xl font-mono font-black text-white tabular-nums">
+                {heroFundCount}
+              </p>
               <p className="text-xs text-slate-400 mt-1">Canlı Takip Edilen</p>
             </div>
             <div>
-              <p className="text-2xl sm:text-3xl font-mono font-black text-emerald-400">%98.5</p>
+              <p className="text-2xl sm:text-3xl font-mono font-black text-emerald-400 tabular-nums">
+                {heroAvgCoverage}
+              </p>
               <p className="text-xs text-slate-400 mt-1">Ortalama Kapsama</p>
             </div>
             <div>
@@ -141,7 +157,6 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* 2. CANLI ÖNİZLEME KARTLARI (TICKER PREVIEW) */}
       <section className="py-16 bg-[#080c14] border-b border-slate-800/80">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="flex flex-col md:flex-row md:items-end justify-between mb-8 gap-4">
@@ -163,83 +178,92 @@ export default function LandingPage() {
             </Link>
           </div>
 
-          {/* Fon Kartları Şeridi */}
-          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4">
-            {estimates.slice(0, 4).map((fund) => {
-              const isPositive = fund.estimatedReturn >= 0;
-              return (
-                <div
-                  key={fund.fundCode}
-                  className="glass-card rounded-2xl p-5 border border-slate-800/90 relative overflow-hidden flex flex-col justify-between"
-                >
-                  <div>
-                    <div className="flex items-center justify-between mb-3">
-                      <span className="font-mono text-base font-extrabold text-white bg-slate-800/80 px-2.5 py-1 rounded-lg border border-slate-700">
-                        {fund.fundCode}
-                      </span>
-                      <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
-                        %{((fund.coverageRatio || 0.98) * 100).toFixed(0)} Kapsama
-                      </span>
+          {estimates.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4">
+              {estimates.slice(0, 4).map((fund) => {
+                const estReturn = Number(fund.estimatedReturn ?? 0);
+                const isPositive = estReturn >= 0;
+                const coverageBadge =
+                  fund.coverageRatio != null && Number.isFinite(fund.coverageRatio)
+                    ? `%${(fund.coverageRatio * 100).toFixed(0)} Kapsama`
+                    : '—';
+                return (
+                  <div
+                    key={fund.fundCode}
+                    className="glass-card rounded-2xl p-5 border border-slate-800/90 relative overflow-hidden flex flex-col justify-between"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between mb-3">
+                        <span className="font-mono text-base font-extrabold text-white bg-slate-800/80 px-2.5 py-1 rounded-lg border border-slate-700">
+                          {fund.fundCode}
+                        </span>
+                        <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
+                          {coverageBadge}
+                        </span>
+                      </div>
+
+                      <h3 className="text-xs font-semibold text-slate-200 line-clamp-1">
+                        {fund.fundTitle}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 line-clamp-1 mb-4">
+                        {fund.manager}
+                      </p>
+
+                      <div className="flex items-baseline justify-between pt-3 border-t border-slate-800">
+                        <span className="text-[10px] uppercase font-semibold text-slate-400">
+                          Tahmini Getiri:
+                        </span>
+                        <span
+                          className={`font-mono text-2xl font-black tabular-nums ${isPositive ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                        >
+                          {isPositive
+                            ? `+${(estReturn * 100).toFixed(2)}%`
+                            : `${(estReturn * 100).toFixed(2)}%`}
+                        </span>
+                      </div>
+
+                      <div className="mt-2.5 flex items-center justify-between text-xs font-mono pt-2 border-t border-slate-800/60">
+                        <span className="text-[10px] text-slate-400 font-sans uppercase">
+                          Birim Pay:
+                        </span>
+                        {fund.currentPrice != null && fund.estimatedPrice != null ? (
+                          <div className="flex items-center gap-1.5 tabular-nums">
+                            <span className="text-slate-400">{Number(fund.currentPrice).toFixed(4)} ₺</span>
+                            <span className="text-slate-500 font-bold">➔</span>
+                            <span className={`font-bold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {Number(fund.estimatedPrice).toFixed(4)} ₺
+                            </span>
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse ml-0.5" title="Canlı Seans Fiyatlaması" />
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                            <span>Canlı Seans Değeri</span>
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          </div>
+                        )}
+                      </div>
                     </div>
 
-                    <h3 className="text-xs font-semibold text-slate-200 line-clamp-1">
-                      {fund.fundTitle}
-                    </h3>
-                    <p className="text-[11px] text-slate-500 line-clamp-1 mb-4">
-                      {fund.manager}
-                    </p>
-
-                    <div className="flex items-baseline justify-between pt-3 border-t border-slate-800">
-                      <span className="text-[10px] uppercase font-semibold text-slate-400">
-                        Tahmini Getiri:
-                      </span>
-                      <span
-                        className={`font-mono text-2xl font-black tabular-nums ${isPositive ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                      >
-                        {isPositive
-                          ? `+${(fund.estimatedReturn * 100).toFixed(2)}%`
-                          : `${(fund.estimatedReturn * 100).toFixed(2)}%`}
-                      </span>
-                    </div>
-
-                    {/* CANLI BİRİM PAY FİYATI (NOMİNAL ₺ DEĞİŞİMİ) */}
-                    <div className="mt-2.5 flex items-center justify-between text-xs font-mono pt-2 border-t border-slate-800/60">
-                      <span className="text-[10px] text-slate-400 font-sans uppercase">
-                        Birim Pay:
-                      </span>
-                      {fund.currentPrice != null && fund.estimatedPrice != null ? (
-                        <div className="flex items-center gap-1.5 tabular-nums">
-                          <span className="text-slate-400">{Number(fund.currentPrice).toFixed(4)} ₺</span>
-                          <span className="text-slate-500 font-bold">➔</span>
-                          <span className={`font-bold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {Number(fund.estimatedPrice).toFixed(4)} ₺
-                          </span>
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse ml-0.5" title="Canlı Seans Fiyatlaması" />
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                          <span>Canlı Seans Değeri</span>
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                        </div>
-                      )}
+                    <div className="mt-4 pt-3 border-t border-slate-800/60 text-center">
+                      <p className="text-[10px] text-amber-400 font-medium">
+                        ⚠️ Ekonometrik model tahminidir; kesin getiri taahhüdü değildir.
+                      </p>
                     </div>
                   </div>
-
-                  {/* KULLANICI İSTEĞİ: AÇIK TAHMİN UYARI ROZETİ */}
-                  <div className="mt-4 pt-3 border-t border-slate-800/60 text-center">
-                    <p className="text-[10px] text-amber-400 font-medium">
-                      ⚠️ Ekonometrik model tahminidir; kesin getiri taahhüdü değildir.
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : hasLoaded ? (
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/40 p-8 text-center text-xs text-slate-400">
+              {loadFailed
+                ? 'Canlı tahmin akışına şu anda ulaşılamıyor.'
+                : 'Henüz aktif takip edilen fon bulunmuyor. Yönetim Portalından fon ekleyebilirsiniz.'}
+            </div>
+          ) : null}
         </div>
       </section>
 
-      {/* 3. KULLANDIĞIMIZ FORMÜLLER VE METODOLOJİ (KULLANICI TALEBİ) */}
       <section id="formuller" className="py-20 bg-slate-950 border-b border-slate-800/80">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-3xl mx-auto mb-14">
@@ -256,9 +280,7 @@ export default function LandingPage() {
             </p>
           </div>
 
-          {/* Formül Sekmeleri */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            {/* Sol Sekme Butonları */}
             <div className="lg:col-span-4 space-y-2">
               {formulas.map((f) => (
                 <button
@@ -277,7 +299,6 @@ export default function LandingPage() {
               ))}
             </div>
 
-            {/* Sağ Formül Detay Kartı */}
             <div className="lg:col-span-8 glass-card rounded-2xl p-6 sm:p-8 border border-slate-700/80 bg-slate-900/80">
               <h3 className="text-lg font-bold text-white mb-2">
                 {formulas[activeFormulaTab].title}
@@ -286,14 +307,12 @@ export default function LandingPage() {
                 {formulas[activeFormulaTab].desc}
               </p>
 
-              {/* Okunabilir Tipografik Finansal Formül Gösterimi */}
               <FormulaDisplay formulaId={activeFormulaTab} />
             </div>
           </div>
         </div>
       </section>
 
-      {/* 4. DÖRT AŞAMALI ÇALIŞMA SÜRECİ */}
       <section className="py-20 bg-[#080c14]">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-2xl mx-auto mb-14">
@@ -301,7 +320,7 @@ export default function LandingPage() {
               Nasıl Çalışır? (4 Kademeli Akış)
             </h2>
             <p className="mt-2 text-xs text-slate-400">
-              KAP'tan indirilen PDF belgesinden gün içi seans sonu mutabakatına kadar
+              KAP&apos;tan indirilen PDF belgesinden gün içi seans sonu mutabakatına kadar
             </p>
           </div>
 
@@ -312,7 +331,7 @@ export default function LandingPage() {
               </div>
               <h3 className="text-sm font-bold text-white mb-1">KAP Raporunu İndir</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Robotumuz KAP'taki en son resmi Portföy Dağılım Raporunu bulur, SHA-256
+                Robotumuz KAP&apos;taki en son resmi Portföy Dağılım Raporunu bulur, SHA-256
                 parmak iziyle indirip Apache PDFBox ile ayrıştırır.
               </p>
             </div>
@@ -345,7 +364,7 @@ export default function LandingPage() {
               </div>
               <h3 className="text-sm font-bold text-white mb-1">Gece TEFAS Mutabakatı</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Gece 23:00'te TEFAS resmi kapanış fiyatı açıklanınca model tahminiyle
+                Gece 23:00&apos;te TEFAS resmi kapanış fiyatı açıklanınca model tahminiyle
                 kıyaslanır; MAE, RMSE ve başarı karnesi üretilir.
               </p>
             </div>

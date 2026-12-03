@@ -12,30 +12,17 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Motorun her dakika fon bazında ürettiği tahmini getiri (Estimated Return)
- * çalıştırma sonuçlarını yönetir.
+ * Fon bazında üretilen gün içi tahmini getiri çalıştırmalarının veritabanı erişim katmanı.
  */
 @Repository
 public interface EstimateRunRepository extends JpaRepository<EstimateRun, UUID> {
 
-    /**
-     * Bir fonun EN SON hesaplanan tahmini getiri kaydını getirir.
-     * Anasayfada kullanıcının gördüğü o anki canlı getiri yüzdesi (%+1.25) bu sorgudan döner.
-     * PageRequest.of(0, 1) ile çağrılır.
-     */
-    @Query("SELECT er FROM EstimateRun er JOIN FETCH er.fund WHERE er.fund.id = :fundId ORDER BY er.calculatedAt DESC")
+    @Query("SELECT er FROM EstimateRun er JOIN FETCH er.fund LEFT JOIN FETCH er.snapshot WHERE er.fund.id = :fundId AND er.fund.deletedAt IS NULL ORDER BY er.calculatedAt DESC, er.createdAt DESC")
     List<EstimateRun> findLatestByFundId(@Param("fundId") UUID fundId, Pageable pageable);
 
-    /**
-     * Fon koduna göre (Örn: "THF") en güncel tahmini getiri kaydını getirir.
-     */
-    @Query("SELECT er FROM EstimateRun er JOIN FETCH er.fund WHERE er.fund.code = :fundCode ORDER BY er.calculatedAt DESC")
+    @Query("SELECT er FROM EstimateRun er JOIN FETCH er.fund LEFT JOIN FETCH er.snapshot WHERE er.fund.code = :fundCode AND er.fund.deletedAt IS NULL ORDER BY er.calculatedAt DESC, er.createdAt DESC")
     List<EstimateRun> findLatestByFundCode(@Param("fundCode") String fundCode, Pageable pageable);
 
-    /**
-     * Bir fonun seans içindeki tahmin geçmişini döner (Örn: 10:00 - 18:00 arası tahmini getiri çizgisi).
-     * Detay sayfasındaki "Gün İçi Fon Getiri Grafiği"ni besler.
-     */
     @Query("SELECT er FROM EstimateRun er WHERE er.fund.id = :fundId " +
            "AND er.calculatedAt BETWEEN :startTime AND :endTime ORDER BY er.calculatedAt ASC")
     List<EstimateRun> findEstimateHistory(
@@ -44,11 +31,18 @@ public interface EstimateRunRepository extends JpaRepository<EstimateRun, UUID> 
             @Param("endTime") LocalDateTime endTime
     );
 
-    /**
-     * Snapshot silindiğinde ilişkili canlı tahmin kayıtlarını temizler.
-     */
-    @org.springframework.data.jpa.repository.Modifying
+    @Query("SELECT er FROM EstimateRun er JOIN FETCH er.fund LEFT JOIN FETCH er.snapshot " +
+           "WHERE er.fund.deletedAt IS NULL AND er.fund.isActive = true " +
+           "AND er.calculatedAt = (SELECT MAX(er2.calculatedAt) FROM EstimateRun er2 WHERE er2.fund.id = er.fund.id) " +
+           "ORDER BY er.calculatedAt DESC, er.createdAt DESC")
+    List<EstimateRun> findLatestEstimateRunsForActiveFunds();
+
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
     @org.springframework.transaction.annotation.Transactional
     @Query("DELETE FROM EstimateRun er WHERE er.snapshot.id = :snapshotId")
     void deleteBySnapshotId(@Param("snapshotId") UUID snapshotId);
+
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("DELETE FROM EstimateRun er WHERE er.fund.id = :fundId")
+    void deleteByFundId(@Param("fundId") UUID fundId);
 }

@@ -2,144 +2,140 @@ package com.fonmap.api.controller;
 
 import com.fonmap.application.service.calculation.ReturnCalculationService;
 import com.fonmap.application.service.calculation.dto.FundEstimateDto;
+import com.fonmap.application.service.fund.event.FundStateChangedEvent;
+import com.fonmap.application.service.pdf.event.PdfReportImportedEvent;
+import com.fonmap.domain.entity.EstimateDetail;
 import com.fonmap.domain.entity.EstimateRun;
 import com.fonmap.domain.entity.Fund;
 import com.fonmap.domain.entity.FundSnapshot;
 import com.fonmap.domain.enums.ConfidenceLevel;
+import com.fonmap.infrastructure.client.tefas.TefasClient;
+import com.fonmap.infrastructure.repository.EstimateDetailRepository;
 import com.fonmap.infrastructure.repository.EstimateRunRepository;
 import com.fonmap.infrastructure.repository.FundRepository;
+import com.fonmap.infrastructure.repository.FundSnapshotRepository;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
-import java.util.UUID;
+import java.time.ZoneId;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
- * =========================================================================================
- * ⚡ CANLI TAHMİN VE GETİRİ REST CONTROLLER (EstimateController)
- * =========================================================================================
- *
- * 📌 NE İŞE YARAR? (JUNIOR MÜHENDİS REHBERİ):
- * Bu Controller, Fonmap platformunun "Canlı Finansal Nabzı"dır.
- * Borsa seansı boyunca üretilen dakikalık tahmini net getirileri (%+2.45),
- * modelimizin kuruşu kuruşuna hesapladığı anlık TL birim pay fiyatını (Örn: 3.4123 TL),
- * güvenilirlik seviyesini (HIGH/MEDIUM) ve getiriye en çok omuz veren / aşağı çeken
- * "Günün Liderleri ve Baskılayanları" dökümünü dış dünyaya sunar.
- *
- * 🏗️ MİMARİDEKİ ROLÜ:
- * 1. GET /api/v1/estimates/latest:
- *    Dashboard ekranı 60 saniyede bir bu uca istek atarak tüm fon kartlarındaki
- *    tahmini TL fiyatlarını ve yeşil/kırmızı yüzde oranlarını anında günceller.
- * 2. GET /api/v1/estimates/{fundCode}:
- *    Kullanıcı fon detayına girdiğinde, hisselerin bireysel katkılarını sıralar;
- *    ilk 5 "Günün Lideri" ve son 5 "Günün Baskılayanı" listesini üretir.
- * 3. GET /api/v1/estimates/{fundCode}/history:
- *    TradingView tarzı gün içi dakikalık tahmin çizgisi (grafik) için zaman serisi döner.
+ * Canlı seans içi tahmini TL fiyatı, getiri yüzdesi, lider/baskılayan hisseler ve gün içi grafik zaman serisi.
  */
 @RestController
 @RequestMapping("/api/v1/estimates")
 @Slf4j
-@CrossOrigin(origins = "*") // Frontend Next.js için CORS erişim izni
 @Tag(name = "2. Canlı Tahminler (Estimate Controller)", description = "Anlık tahmini TL fiyatı, getiri yüzdesi ve günün lider/baskılayan hisseleri")
 @RequiredArgsConstructor
 public class EstimateController {
 
+    private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
+    private static final long CACHE_TTL_MS = 30_000;
+
     private final FundRepository fundRepository;
     private final EstimateRunRepository estimateRunRepository;
     private final ReturnCalculationService returnCalculationService;
-    private final com.fonmap.infrastructure.repository.FundSnapshotRepository fundSnapshotRepository;
-    private final com.fonmap.infrastructure.repository.EstimateDetailRepository estimateDetailRepository;
-    private final com.fonmap.infrastructure.client.tefas.TefasClient tefasClient;
+    private final FundSnapshotRepository fundSnapshotRepository;
+    private final EstimateDetailRepository estimateDetailRepository;
+    private final TefasClient tefasClient;
 
-    // Yüksek performanslı in-memory önbellek (30 saniye TTL - 1 ms hızlı yanıt)
-    private volatile List<LiveFundCardResponse> cachedLatestResponses = null;
-    private volatile long lastCalculationTimestamp = 0;
-    private static final long CACHE_TTL_MS = 30_000;
+    @Autowired(required = false)
+    private Clock clock = Clock.system(ISTANBUL_ZONE);
 
-    private record CachedFundDetail(FundEstimateDetailResponse response, long timestamp) {}
-    private final java.util.Map<String, CachedFundDetail> cachedDetails = new java.util.concurrent.ConcurrentHashMap<>();
+    private record CachedLatest(List<LiveFundCardResponse> responses, long timestamp) {
+    }
 
-    /**
-     * 1. UÇ NOKTA: Tüm Aktif Fonların Canlı Tahmin Kartları
-     * -------------------------------------------------------------------------------------
-     * Dashboard ana sayfasında 60 saniyelik periyotlarla çağrılır.
-     * Her fon için TEFAS dünkü resmi fiyatı, bizim hesapladığımız anlık TL fiyatı
-     * ve net getiri yüzdesini topluca döner.
-     *
-     * @return Tüm aktif fonların canlı tahmin kart listesi
-     */
+    private record CachedFundDetail(FundEstimateDetailResponse response, long timestamp) {
+    }
+
+    private volatile CachedLatest cachedLatest = null;
+    private final java.util.concurrent.atomic.AtomicLong cacheEpoch = new java.util.concurrent.atomic.AtomicLong(0);
+    private final Map<String, CachedFundDetail> cachedDetails = new ConcurrentHashMap<>();
+
+    private Clock effectiveClock() {
+        return clock != null ? clock : Clock.system(ISTANBUL_ZONE);
+    }
+
     @GetMapping({"", "/latest"})
-    @Operation(
-            summary = "Tüm Fonların Güncel Tahminleri",
-            description = "Aktif fonların en son hesaplanan tahmini TL birim fiyatlarını, yüzde getirilerini ve güven skorlarını döner."
-    )
+    @Operation(summary = "Tüm Aktif Fonların Güncel Tahminleri")
     public ResponseEntity<List<LiveFundCardResponse>> getLatestEstimates(
-            @Parameter(description = "Önbelleği atlayıp taze hesaplama yapmaya zorla")
             @RequestParam(required = false, defaultValue = "false") boolean force) {
 
-        long now = System.currentTimeMillis();
-        if (!force && cachedLatestResponses != null && (now - lastCalculationTimestamp < CACHE_TTL_MS)) {
-            return ResponseEntity.ok(cachedLatestResponses);
+        long now = effectiveClock().millis();
+        CachedLatest snapshotCache = this.cachedLatest;
+        if (!force && snapshotCache != null && (now - snapshotCache.timestamp() < CACHE_TTL_MS)) {
+            return ResponseEntity.ok(snapshotCache.responses());
         }
-
-        log.info("[EstimateController] GET /api/v1/estimates/latest isteği işleniyor (force={}).", force);
+        long startEpoch = cacheEpoch.get();
 
         List<Fund> activeFunds = fundRepository.findAllActiveFundsOrdered();
+        Map<UUID, FundSnapshot> latestSnapshotByFundId = fundSnapshotRepository.findLatestSnapshotsForAllActiveFunds()
+                .stream()
+                .filter(s -> s.getFund() != null && s.getFund().getId() != null)
+                .collect(Collectors.toMap(
+                        s -> s.getFund().getId(),
+                        Function.identity(),
+                        (a, b) -> (a.getCreatedAt() != null && b.getCreatedAt() != null
+                                && b.getCreatedAt().isAfter(a.getCreatedAt())) ? b : a));
+
+        Map<UUID, EstimateRun> latestRunByFundId = force
+                ? Collections.emptyMap()
+                : estimateRunRepository.findLatestEstimateRunsForActiveFunds()
+                        .stream()
+                        .filter(r -> r.getFund() != null && r.getFund().getId() != null)
+                        .collect(Collectors.toMap(
+                                r -> r.getFund().getId(),
+                                Function.identity(),
+                                (a, b) -> a));
+
         List<LiveFundCardResponse> responses = new ArrayList<>(activeFunds.size());
 
         for (Fund fund : activeFunds) {
-            List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(
-                    fund.getCode(), PageRequest.of(0, 1));
-            LocalDate snapDate = snapshots.isEmpty() ? null : snapshots.get(0).getSnapshotDate();
-            BigDecimal stockRatio = snapshots.isEmpty() ? null : snapshots.get(0).getStockRatio();
-            BigDecimal tnv = snapshots.isEmpty() ? null : snapshots.get(0).getTotalNetAssetValue();
+            FundSnapshot snap = latestSnapshotByFundId.get(fund.getId());
+            LocalDate snapDate = snap != null ? snap.getSnapshotDate() : null;
+            BigDecimal stockRatio = snap != null ? snap.getStockRatio() : null;
+            BigDecimal tnv = snap != null ? snap.getTotalNetAssetValue() : null;
 
             if (force) {
                 try {
-                    // Kullanıcı zorla yenileme istediğinde motoru çalıştır
                     FundEstimateDto estimate = returnCalculationService.calculateAndSave(fund.getCode());
                     responses.add(new LiveFundCardResponse(
-                            fund.getId(),
-                            fund.getCode(),
-                            fund.getTitle(),
-                            fund.getManager(),
-                            estimate.getCurrentPrice(),
-                            estimate.getEstimatedPrice(),
-                            estimate.getEstimatedReturn(),
-                            estimate.getCoverageRatio(),
-                            estimate.getConfidenceLevel(),
-                            estimate.getCalculatedAt(),
-                            snapDate,
-                            stockRatio,
-                            tnv
-                    ));
+                            fund.getId(), fund.getCode(), fund.getTitle(), fund.getManager(),
+                            estimate.getCurrentPrice(), estimate.getEstimatedPrice(), estimate.getEstimatedReturn(),
+                            estimate.getCoverageRatio(), estimate.getConfidenceLevel(), estimate.getCalculatedAt(),
+                            snapDate, stockRatio, tnv));
                     continue;
                 } catch (Exception e) {
                     log.warn("[EstimateController] Fon '{}' force hesaplama hatası: {}", fund.getCode(), e.getMessage());
+                    continue;
                 }
             }
 
-            // Normal istek: Veritabanındaki en güncel tamamlanmış kaydı oku (2-3 ms hızında)
-            List<EstimateRun> latestRuns = estimateRunRepository.findLatestByFundCode(
-                    fund.getCode(), PageRequest.of(0, 1));
-
-            if (!latestRuns.isEmpty()) {
-                EstimateRun last = latestRuns.get(0);
+            EstimateRun last = latestRunByFundId.get(fund.getId());
+            boolean runMatchesSnap = last != null
+                    && (snap == null || last.getSnapshot() == null || Objects.equals(last.getSnapshot().getId(), snap.getId()));
+            if (runMatchesSnap) {
                 BigDecimal curPrice = null;
                 BigDecimal estPrice = null;
                 try {
@@ -151,126 +147,92 @@ public class EstimateController {
                                     .setScale(6, RoundingMode.HALF_UP);
                         }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                }
 
                 responses.add(new LiveFundCardResponse(
-                        fund.getId(),
-                        fund.getCode(),
-                        fund.getTitle(),
-                        fund.getManager(),
-                        curPrice,
-                        estPrice,
-                        last.getEstimatedReturn(),
-                        last.getCoverageRatio(),
-                        last.getConfidenceLevel(),
-                        last.getCalculatedAt(),
-                        snapDate,
-                        stockRatio,
-                        tnv
-                ));
+                        fund.getId(), fund.getCode(), fund.getTitle(), fund.getManager(),
+                        curPrice, estPrice, last.getEstimatedReturn(),
+                        last.getCoverageRatio(), last.getConfidenceLevel(), last.getCalculatedAt(),
+                        snapDate, stockRatio, tnv));
             } else {
-                // Veritabanında kayıt yoksa hesapla
                 try {
                     FundEstimateDto estimate = returnCalculationService.calculateAndSave(fund.getCode());
                     responses.add(new LiveFundCardResponse(
-                            fund.getId(),
-                            fund.getCode(),
-                            fund.getTitle(),
-                            fund.getManager(),
-                            estimate.getCurrentPrice(),
-                            estimate.getEstimatedPrice(),
-                            estimate.getEstimatedReturn(),
-                            estimate.getCoverageRatio(),
-                            estimate.getConfidenceLevel(),
-                            estimate.getCalculatedAt(),
-                            snapDate,
-                            stockRatio,
-                            tnv
-                    ));
+                            fund.getId(), fund.getCode(), fund.getTitle(), fund.getManager(),
+                            estimate.getCurrentPrice(), estimate.getEstimatedPrice(), estimate.getEstimatedReturn(),
+                            estimate.getCoverageRatio(), estimate.getConfidenceLevel(), estimate.getCalculatedAt(),
+                            snapDate, stockRatio, tnv));
                 } catch (Exception ex) {
-                    log.warn("[EstimateController] İlk hesaplama yapılamadı: {}", ex.getMessage());
+                    log.warn("[EstimateController] Fon '{}' ilk hesaplama yapılamadı: {}", fund.getCode(), ex.getMessage());
                 }
             }
         }
 
-        if (!responses.isEmpty()) {
-            cachedLatestResponses = responses;
-            lastCalculationTimestamp = System.currentTimeMillis();
+        if (force) {
+            cachedDetails.clear();
+        }
+        if (!responses.isEmpty() && cacheEpoch.get() == startEpoch) {
+            this.cachedLatest = new CachedLatest(List.copyOf(responses), effectiveClock().millis());
         }
 
         return ResponseEntity.ok(responses);
     }
 
-    /**
-     * 2. UÇ NOKTA: Tek Bir Fonun Detaylı Canlı Tahmini ve Lider/Baskılayanlar Listesi
-     * -------------------------------------------------------------------------------------
-     * Kullanıcı fon detay sayfasına girdiğinde çalışır.
-     * Getiriye en çok omuz veren 5 hisse (Liderler) ve en çok aşağı çeken 5 hisseyi (Baskılayanlar)
-     * katkı paylarıyla birlikte döner.
-     *
-     * @param fundCode 3 harfli fon kodu (Örn: "THF", "TTE")
-     * @return Fonun detaylı tahmini, liderler ve baskılayanlar listesi
-     */
     @GetMapping("/{fundCode}")
-    @Operation(
-            summary = "Fonun Detaylı Tahmini ve Lider/Baskılayan Hisseleri",
-            description = "Fonun canlı TL fiyatı ve getirisinin yanı sıra fona en çok kazandıran ilk 5 (Liderler) ve en çok düşüren 5 (Baskılayanlar) hisseyi döner."
-    )
+    @Operation(summary = "Fonun Detaylı Tahmini ve Lider/Baskılayan Hisseleri")
     public ResponseEntity<FundEstimateDetailResponse> getEstimateForFund(
-            @Parameter(description = "Resmi fon kodu (Örn: THF, TTE)", example = "THF")
-            @PathVariable String fundCode,
-            @Parameter(description = "Önbelleği atlayıp taze hesaplama yapmaya zorla")
+            @Parameter(description = "Resmi fon kodu", example = "TTE") @PathVariable String fundCode,
             @RequestParam(required = false, defaultValue = "false") boolean force) {
 
-        String normalizedCode = fundCode.trim().toUpperCase();
+        String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
 
-        long now = System.currentTimeMillis();
+        long now = effectiveClock().millis();
         CachedFundDetail cached = cachedDetails.get(normalizedCode);
         if (!force && cached != null && (now - cached.timestamp() < CACHE_TTL_MS)) {
             return ResponseEntity.ok(cached.response());
         }
+        long startEpoch = cacheEpoch.get();
 
-        log.info("[EstimateController] GET /api/v1/estimates/{} detayı hesaplanıyor (force={}).", normalizedCode, force);
-
-        // 1. ADIM: Fonun varlığını doğrula
-        Fund fund = fundRepository.findByCode(normalizedCode)
+        Fund fund = fundRepository.findActiveByCode(normalizedCode)
                 .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND, "Sistemde '" + normalizedCode + "' kodlu bir fon bulunamadı!"));
+                        HttpStatus.NOT_FOUND, "Sistemde '" + normalizedCode + "' kodlu aktif bir fon bulunamadı!"));
 
-        // En son snapshot verilerini al
-        List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(
-                normalizedCode, PageRequest.of(0, 1));
-        LocalDate snapshotDate = snapshots.isEmpty() ? null : snapshots.get(0).getSnapshotDate();
-        BigDecimal stockRatio = snapshots.isEmpty() ? null : snapshots.get(0).getStockRatio();
-        BigDecimal viopCashRatio = snapshots.isEmpty() ? null : snapshots.get(0).getViopCashRatio();
-        BigDecimal totalNetAssetValue = snapshots.isEmpty() ? null : snapshots.get(0).getTotalNetAssetValue();
+        List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(normalizedCode, PageRequest.of(0, 1));
+        FundSnapshot latestSnap = snapshots.isEmpty() ? null : snapshots.get(0);
+        LocalDate snapshotDate = latestSnap != null ? latestSnap.getSnapshotDate() : null;
+        BigDecimal stockRatio = latestSnap != null ? latestSnap.getStockRatio() : null;
+        BigDecimal viopCashRatio = latestSnap != null ? latestSnap.getViopCashRatio() : null;
+        BigDecimal totalNetAssetValue = latestSnap != null ? latestSnap.getTotalNetAssetValue() : null;
 
-        // 2. ADIM: HIZLI YOL (Instant Fast-Path): force=false ise veritabanındaki en son hazır tahmin ve detaylarını oku (2-5 ms)
         if (!force) {
-            List<EstimateRun> latestRuns = estimateRunRepository.findLatestByFundCode(
-                    normalizedCode, PageRequest.of(0, 1));
+            List<EstimateRun> latestRuns = estimateRunRepository.findLatestByFundCode(normalizedCode, PageRequest.of(0, 1));
             if (!latestRuns.isEmpty()) {
                 EstimateRun run = latestRuns.get(0);
-                List<com.fonmap.domain.entity.EstimateDetail> details =
-                        estimateDetailRepository.findByEstimateRunIdWithInstrument(run.getId());
+                boolean runMatchesSnap = latestSnap == null
+                        || run.getSnapshot() == null
+                        || Objects.equals(run.getSnapshot().getId(), latestSnap.getId());
+                List<EstimateDetail> details = runMatchesSnap
+                        ? estimateDetailRepository.findByEstimateRunIdWithInstrument(run.getId())
+                        : Collections.emptyList();
 
                 if (!details.isEmpty()) {
+                    BigDecimal estimatedReturn = run.getEstimatedReturn() != null ? run.getEstimatedReturn() : BigDecimal.ZERO;
                     BigDecimal curPrice = null;
                     BigDecimal estPrice = null;
                     try {
                         var tefasOpt = tefasClient.fetchLatestFundPrice(normalizedCode);
                         if (tefasOpt.isPresent() && tefasOpt.get().getUnitPrice() != null) {
                             curPrice = tefasOpt.get().getUnitPrice();
-                            if (run.getEstimatedReturn() != null) {
-                                estPrice = curPrice.multiply(BigDecimal.ONE.add(run.getEstimatedReturn()))
-                                        .setScale(6, RoundingMode.HALF_UP);
-                            }
+                            estPrice = curPrice.multiply(BigDecimal.ONE.add(estimatedReturn))
+                                    .setScale(6, RoundingMode.HALF_UP);
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                    }
 
                     BigDecimal annualFee = fund.getAnnualFeeRatio() != null ? fund.getAnnualFeeRatio() : BigDecimal.ZERO;
-                    BigDecimal dailyFee = annualFee.divide(BigDecimal.valueOf(252), 6, RoundingMode.HALF_UP);
-                    BigDecimal grossReturn = run.getEstimatedReturn().add(dailyFee);
+                    BigDecimal dailyFee = annualFee.divide(BigDecimal.valueOf(365), 6, RoundingMode.HALF_UP);
+                    BigDecimal grossReturn = estimatedReturn.add(dailyFee);
 
                     List<ContributorItem> allHoldings = details.stream()
                             .map(d -> new ContributorItem(
@@ -279,127 +241,83 @@ public class EstimateController {
                                     d.getEffectiveWeight(),
                                     d.getAssetReturn(),
                                     d.getWeightedContribution(),
-                                    false
-                            ))
+                                    Boolean.TRUE.equals(d.getIsShort()),
+                                    d.getInstrument() != null && d.getInstrument().getAssetClass() != null
+                                            ? d.getInstrument().getAssetClass().name()
+                                            : "EQUITY"))
                             .toList();
 
+                    Comparator<ContributorItem> byContribution = Comparator.comparing(
+                            item -> item.weightedContribution() != null ? item.weightedContribution() : BigDecimal.ZERO);
+
                     List<ContributorItem> leaders = allHoldings.stream()
-                            .sorted(Comparator.comparing(ContributorItem::weightedContribution, Comparator.reverseOrder()))
+                            .sorted(byContribution.reversed())
                             .limit(5)
                             .toList();
 
                     List<ContributorItem> laggards = allHoldings.stream()
-                            .sorted(Comparator.comparing(ContributorItem::weightedContribution))
+                            .sorted(byContribution)
                             .limit(5)
                             .toList();
 
                     FundEstimateDetailResponse fastResponse = new FundEstimateDetailResponse(
-                            run.getId(),
-                            normalizedCode,
-                            fund.getTitle(),
-                            fund.getManager(),
-                            curPrice,
-                            estPrice,
-                            run.getEstimatedReturn(),
-                            grossReturn,
-                            dailyFee,
-                            run.getCoverageRatio(),
-                            run.getConfidenceLevel(),
-                            run.getCalculatedAt(),
-                            snapshotDate,
-                            stockRatio,
-                            viopCashRatio,
-                            totalNetAssetValue,
-                            leaders,
-                            laggards,
-                            allHoldings
-                    );
+                            run.getId(), normalizedCode, fund.getTitle(), fund.getManager(),
+                            curPrice, estPrice, estimatedReturn, grossReturn, dailyFee,
+                            run.getCoverageRatio(), run.getConfidenceLevel(), run.getCalculatedAt(),
+                            snapshotDate, stockRatio, viopCashRatio, totalNetAssetValue,
+                            leaders, laggards, allHoldings);
 
-                    cachedDetails.put(normalizedCode, new CachedFundDetail(fastResponse, now));
+                    if (cacheEpoch.get() == startEpoch) {
+                        cachedDetails.put(normalizedCode, new CachedFundDetail(fastResponse, effectiveClock().millis()));
+                    }
                     return ResponseEntity.ok(fastResponse);
                 }
             }
         }
 
-        // 3. ADIM: Canlı getiri ve hisse katkı motorunu çalıştır (Cold start veya force=true)
         FundEstimateDto estimate = returnCalculationService.calculateAndSave(normalizedCode);
 
-        // 3. ADIM: Hisseleri getiri katkısına göre (weightedContribution) sırala
         List<FundEstimateDto.EstimateDetailItem> allItems = estimate.getDetails() != null
                 ? new ArrayList<>(estimate.getDetails())
                 : new ArrayList<>();
 
-        allItems.sort(Comparator.comparing(
-                item -> item.getWeightedContribution() != null ? item.getWeightedContribution() : BigDecimal.ZERO,
-                Comparator.reverseOrder()));
+        Comparator<FundEstimateDto.EstimateDetailItem> byItemContribution = Comparator.comparing(
+                item -> item.getWeightedContribution() != null ? item.getWeightedContribution() : BigDecimal.ZERO);
 
-        // 4. ADIM: İlk 5 Lider (Top Gainers) ve Son 5 Baskılayan (Top Losers)
-        List<ContributorItem> leaders = allItems.stream()
-                .limit(5)
-                .map(this::mapToContributor)
-                .toList();
+        allItems.sort(byItemContribution.reversed());
 
-        List<ContributorItem> laggards = allItems.stream()
-                .sorted(Comparator.comparing(item -> item.getWeightedContribution() != null ? item.getWeightedContribution() : BigDecimal.ZERO))
-                .limit(5)
-                .map(this::mapToContributor)
-                .toList();
-
-        // 5. ADIM: Tüm alt varlıkların tam dökümü
-        List<ContributorItem> allContributors = allItems.stream()
-                .map(this::mapToContributor)
-                .toList();
+        List<ContributorItem> leaders = allItems.stream().limit(5).map(this::mapToContributor).toList();
+        List<ContributorItem> laggards = allItems.stream().sorted(byItemContribution).limit(5).map(this::mapToContributor).toList();
+        List<ContributorItem> allContributors = allItems.stream().map(this::mapToContributor).toList();
 
         FundEstimateDetailResponse response = new FundEstimateDetailResponse(
-                estimate.getEstimateRunId(),
-                estimate.getFundCode(),
-                estimate.getFundTitle(),
-                fund.getManager(),
-                estimate.getCurrentPrice(),
-                estimate.getEstimatedPrice(),
-                estimate.getEstimatedReturn(),
-                estimate.getGrossReturn(),
-                estimate.getDailyFee(),
-                estimate.getCoverageRatio(),
-                estimate.getConfidenceLevel(),
-                estimate.getCalculatedAt(),
-                snapshotDate,
-                stockRatio,
-                viopCashRatio,
-                totalNetAssetValue,
-                leaders,
-                laggards,
-                allContributors
-        );
+                estimate.getEstimateRunId(), estimate.getFundCode(), estimate.getFundTitle(), fund.getManager(),
+                estimate.getCurrentPrice(), estimate.getEstimatedPrice(), estimate.getEstimatedReturn(),
+                estimate.getGrossReturn(), estimate.getDailyFee(), estimate.getCoverageRatio(),
+                estimate.getConfidenceLevel(), estimate.getCalculatedAt(),
+                snapshotDate, stockRatio, viopCashRatio, totalNetAssetValue,
+                leaders, laggards, allContributors);
 
-        cachedDetails.put(normalizedCode, new CachedFundDetail(response, now));
-
+        if (force) {
+            this.cachedLatest = null;
+        }
+        if (cacheEpoch.get() == startEpoch) {
+            cachedDetails.put(normalizedCode, new CachedFundDetail(response, effectiveClock().millis()));
+        }
         return ResponseEntity.ok(response);
     }
 
-    /**
-     * 3. UÇ NOKTA: Gün İçi Dakikalık Tahmin Çizgisi (Grafik Zaman Serisi)
-     * -------------------------------------------------------------------------------------
-     * Detay ekranında gün içi seans grafiğini çizmek için bugünkü tüm tahmin noktalarını döner.
-     *
-     * @param fundCode Fon kodu
-     * @return Dakikalık getiri zaman serisi listesi
-     */
     @GetMapping("/{fundCode}/history")
-    @Operation(
-            summary = "Gün İçi Tahmin Geçmişi (Grafik Serisi)",
-            description = "Seans boyunca (10:00 - 18:00) üretilen dakikalık tahmin geçmişini çizgi grafik için döner."
-    )
-    public ResponseEntity<List<EstimateHistoryPoint>> getIntradayHistory(
-            @PathVariable String fundCode) {
-
-        String normalizedCode = fundCode.trim().toUpperCase();
-        Fund fund = fundRepository.findByCode(normalizedCode)
+    @Operation(summary = "Gün İçi Tahmin Geçmişi (Grafik Serisi)")
+    public ResponseEntity<List<EstimateHistoryPoint>> getIntradayHistory(@PathVariable String fundCode) {
+        String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
+        Fund fund = fundRepository.findActiveByCode(normalizedCode)
                 .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND, "Fon bulunamadı: " + normalizedCode));
+                        HttpStatus.NOT_FOUND, "Aktif fon bulunamadı: " + normalizedCode));
 
-        LocalDateTime startOfDay = LocalDate.now().atStartOfDay();
-        LocalDateTime endOfDay = LocalDate.now().atTime(LocalTime.MAX);
+        LocalDate today = LocalDate.now(effectiveClock());
+        LocalDateTime startOfDay = today.atStartOfDay();
+        LocalDateTime endOfDay = today.atTime(LocalTime.MAX);
 
         List<EstimateRun> history = estimateRunRepository.findEstimateHistory(fund.getId(), startOfDay, endOfDay);
 
@@ -407,8 +325,7 @@ public class EstimateController {
                 .map(run -> new EstimateHistoryPoint(
                         run.getCalculatedAt(),
                         run.getEstimatedReturn(),
-                        run.getCoverageRatio()
-                ))
+                        run.getCoverageRatio()))
                 .toList();
 
         return ResponseEntity.ok(points);
@@ -421,36 +338,47 @@ public class EstimateController {
                 item.getEffectiveWeight(),
                 item.getAssetReturn(),
                 item.getWeightedContribution(),
-                item.isShort()
-        );
+                item.isShort(),
+                item.getAssetClass() != null ? item.getAssetClass() : "EQUITY");
     }
 
-    // =========================================================================================
-    // 📦 DTO (RECORD) MODELLERİ
-    // =========================================================================================
+    public void invalidateCache() {
+        this.cacheEpoch.incrementAndGet();
+        this.cachedLatest = null;
+        this.cachedDetails.clear();
+    }
 
-    /**
-     * Dashboard Ana Ekran Kartı Tahmin DTO'su.
-     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onPdfReportImported(PdfReportImportedEvent event) {
+        invalidateCache();
+        log.debug("[EstimateController] Yeni PDF ({}) sonrası tahmin önbelleği temizlendi.",
+                event != null ? event.fundCode() : "?");
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onFundStateChanged(FundStateChangedEvent event) {
+        invalidateCache();
+        log.debug("[EstimateController] Fon ({}) durum değişikliği ({}) sonrası tahmin önbelleği temizlendi.",
+                event != null ? event.fundCode() : "?",
+                event != null ? event.action() : "?");
+    }
+
     public record LiveFundCardResponse(
             UUID fundId,
             String fundCode,
             String fundTitle,
             String manager,
-            BigDecimal officialPrice,       // Dünkü Resmi Kapanış (TEFAS TL)
-            BigDecimal estimatedPrice,      // Bugün Bizim Modelin Tahmini (TL)
-            BigDecimal estimatedReturn,     // Net Tahmini Getiri (%)
-            BigDecimal coverageRatio,       // Kapsama Oranı
-            ConfidenceLevel confidenceLevel,// HIGH, MEDIUM, LOW
-            LocalDateTime calculatedAt,     // Son Güncelleme Zamanı
+            BigDecimal officialPrice,
+            BigDecimal estimatedPrice,
+            BigDecimal estimatedReturn,
+            BigDecimal coverageRatio,
+            ConfidenceLevel confidenceLevel,
+            LocalDateTime calculatedAt,
             LocalDate snapshotDate,
             BigDecimal stockRatio,
-            BigDecimal totalNetAssetValue
-    ) {}
+            BigDecimal totalNetAssetValue) {
+    }
 
-    /**
-     * Detay Ekranı Kapsamlı Tahmin ve Katkı DTO'su.
-     */
     public record FundEstimateDetailResponse(
             UUID estimateRunId,
             String fundCode,
@@ -468,39 +396,24 @@ public class EstimateController {
             BigDecimal stockRatio,
             BigDecimal viopCashRatio,
             BigDecimal totalNetAssetValue,
-            List<ContributorItem> leaders,    // Günün Liderleri (İlk 5)
-            List<ContributorItem> laggards,   // Günün Baskılayanları (İlk 5)
-            List<ContributorItem> allHoldings // Tüm Portföy
-    ) {}
+            List<ContributorItem> leaders,
+            List<ContributorItem> laggards,
+            List<ContributorItem> allHoldings) {
+    }
 
-    /**
-     * Tekil Varlık/Hisse Katkı DTO'su.
-     */
     public record ContributorItem(
             String ticker,
             String title,
             BigDecimal effectiveWeight,
             BigDecimal assetReturn,
             BigDecimal weightedContribution,
-            boolean isShort
-    ) {}
-
-    /**
-     * Zamanlayıcı (LiveEstimateScheduler) her dakika hesaplama döngüsünü bitirdiğinde
-     * veya yeni bir KAP/fiyat verisi geldiğinde önbelleği anında temizler.
-     */
-    public void invalidateCache() {
-        this.cachedLatestResponses = null;
-        this.lastCalculationTimestamp = 0L;
-        this.cachedDetails.clear();
+            boolean isShort,
+            String assetClass) {
     }
 
-    /**
-     * Grafik İçin Zaman Noktası DTO'su.
-     */
     public record EstimateHistoryPoint(
             LocalDateTime timestamp,
             BigDecimal estimatedReturn,
-            BigDecimal coverageRatio
-    ) {}
+            BigDecimal coverageRatio) {
+    }
 }

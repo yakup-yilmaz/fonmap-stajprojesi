@@ -3,9 +3,13 @@ package com.fonmap.infrastructure.client.tcmb;
 import com.fonmap.infrastructure.client.PriceProvider;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.exception.PriceProviderException;
+import com.fonmap.infrastructure.config.PolicyRateProperties;
+import com.fonmap.infrastructure.service.InstrumentClassificationService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.w3c.dom.Document;
@@ -17,16 +21,15 @@ import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.*;
 
 /**
- * 3. Resmi Gösterge Döviz Sağlayıcısı: TCMB (Türkiye Cumhuriyet Merkez Bankası)
- * İstemcisi.
- * 
- * TCMB'nin halka açık 'https://www.tcmb.gov.tr/kurlar/today.xml' bültenini
- * okur.
- * TEFAS fon mutabakatlarında kullanılan resmi USD/TRY, EUR/TRY kurlarını çeker.
+ * TCMB resmi günlük kur XML servisinden ({@code today.xml}) döviz kurlarını okur ve
+ * repo/mevduat enstrümanları için yapılandırılmış politika faizinden günlük getiri tahakkuku üretir.
  */
 @Slf4j
 @Component("tcmbPriceProvider")
@@ -37,20 +40,40 @@ public class TcmbPriceProvider implements PriceProvider {
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
     private final RestClient restClient;
+    private final PolicyRateProperties policyRateProperties;
+    private final InstrumentClassificationService classificationService;
 
-    @org.springframework.beans.factory.annotation.Value("${fonmap.macro.policy-rate:0.370000}")
-    private BigDecimal policyRate = new BigDecimal("0.370000");
+    @Autowired
+    public TcmbPriceProvider(
+            PolicyRateProperties policyRateProperties,
+            InstrumentClassificationService classificationService) {
+        this.policyRateProperties = policyRateProperties != null
+                ? policyRateProperties
+                : new PolicyRateProperties();
+        this.classificationService = classificationService != null
+                ? classificationService
+                : new InstrumentClassificationService();
+        this.restClient = buildDefaultRestClient();
+    }
 
     public TcmbPriceProvider() {
-        this.restClient = RestClient.builder()
-                .defaultHeader(HttpHeaders.USER_AGENT, USER_AGENT)
-                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_XML_VALUE, MediaType.TEXT_XML_VALUE, "*/*")
-                .build();
+        this(new PolicyRateProperties(), new InstrumentClassificationService());
     }
 
     public TcmbPriceProvider(BigDecimal policyRate) {
-        this.policyRate = policyRate != null ? policyRate : new BigDecimal("0.370000");
-        this.restClient = RestClient.builder()
+        this(new PolicyRateProperties(policyRate), new InstrumentClassificationService());
+    }
+
+    private static RestClient buildDefaultRestClient() {
+        HttpClient jdkClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(jdkClient);
+        requestFactory.setReadTimeout(Duration.ofSeconds(10));
+
+        return RestClient.builder()
+                .requestFactory(requestFactory)
                 .defaultHeader(HttpHeaders.USER_AGENT, USER_AGENT)
                 .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_XML_VALUE, MediaType.TEXT_XML_VALUE, "*/*")
                 .build();
@@ -58,7 +81,7 @@ public class TcmbPriceProvider implements PriceProvider {
 
     @Override
     public MarketPriceDto getPrice(String symbol) {
-        if (isRepoOrInterestSymbol(symbol)) {
+        if (classificationService.isMoneyMarketOrRepo(symbol)) {
             return fetchPolicyRate(symbol);
         }
 
@@ -82,14 +105,15 @@ public class TcmbPriceProvider implements PriceProvider {
             return List.of();
         }
 
-        // XML bültenini tek bir HTTP isteği ile alıp tüm kurları hafızaya yükler (N
-        // istek atmaz)
-        Map<String, MarketPriceDto> allRates = fetchAllRates();
+        boolean needsFx = symbols.stream().anyMatch(s -> s != null && !classificationService.isMoneyMarketOrRepo(s));
+        Map<String, MarketPriceDto> allRates = needsFx ? fetchAllRates() : Collections.emptyMap();
         List<MarketPriceDto> result = new ArrayList<>();
-        MarketPriceDto policyRateDto = null;
 
         for (String symbol : symbols) {
-            if (isRepoOrInterestSymbol(symbol)) {
+            if (symbol == null || symbol.isBlank()) {
+                continue;
+            }
+            if (classificationService.isMoneyMarketOrRepo(symbol)) {
                 result.add(fetchPolicyRate(symbol));
                 continue;
             }
@@ -106,36 +130,15 @@ public class TcmbPriceProvider implements PriceProvider {
         return result;
     }
 
-    /**
-     * TCMB'nin resmi politika (1 hafta vadeli repo ihale) faiz oranını döner.
-     * Şartname Madde 4.5 uyarınca günlük tahakkuk oranını (gunluk_getiri =
-     * yillik_faiz / 365) hesaplar.
-     */
     public MarketPriceDto fetchPolicyRate() {
         return fetchPolicyRate("REPO");
     }
 
     public MarketPriceDto fetchPolicyRate(String symbol) {
         String sym = symbol != null ? symbol.trim().toUpperCase(Locale.ROOT) : "REPO";
-        log.info("[{}] Resmi TCMB politika ve repo faiz oranı uygulandı: %{} (Yıllık: {}, Sembol: {})",
-                PROVIDER_NAME, policyRate.multiply(BigDecimal.valueOf(100)), policyRate, sym);
+        BigDecimal policyRate = policyRateProperties.getEffectivePolicyRate();
+        log.debug("[{}] Resmi TCMB politika faizi uygulandı: {} (Sembol: {})", PROVIDER_NAME, policyRate, sym);
         return MarketPriceDto.ofRepo(sym, policyRate, PROVIDER_NAME);
-    }
-
-    private boolean isRepoOrInterestSymbol(String symbol) {
-        if (symbol == null)
-            return false;
-        String s = symbol.trim().toUpperCase(Locale.ROOT);
-        return s.equals("REPO") || s.equals("FAIZ") || s.equals("TRY_REPO")
-                || s.equals("OVERNIGHT") || s.equals("OVERNIGHT_REPO") || s.equals("POLICY_RATE")
-                || s.equals("TMM") || s.equals("BPP") || s.equals("TPP")
-                || s.contains("TAKASBANK") || s.contains("MEVDUAT")
-                || s.contains("TEMINAT") || s.contains("TEMİNAT") || s.equals("VIOP")
-                || isBondOrBillIsin(s);
-    }
-
-    private static boolean isBondOrBillIsin(String s) {
-        return s.matches("^TR[FTPSKB][A-Z0-9_]+$");
     }
 
     @Override
@@ -143,10 +146,6 @@ public class TcmbPriceProvider implements PriceProvider {
         return PROVIDER_NAME;
     }
 
-    /**
-     * TCMB today.xml dosyasını indirir ve tüm döviz kurlarını DOM ile ayrıştırıp
-     * haritaya dönüştürür.
-     */
     public Map<String, MarketPriceDto> fetchAllRates() {
         try {
             String xmlResponse = restClient.get()
@@ -170,7 +169,6 @@ public class TcmbPriceProvider implements PriceProvider {
 
     private Map<String, MarketPriceDto> parseXml(String xmlContent) throws Exception {
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-        // XXE (XML External Entity) açıklarını engelleme
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
         factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
@@ -195,39 +193,23 @@ public class TcmbPriceProvider implements PriceProvider {
                 }
 
                 String forexSellingStr = getElementText(elem, "ForexSelling");
-                String forexBuyingStr = getElementText(elem, "ForexBuying");
-
-                // Eğer ForexSelling boşsa BanknoteSelling dene
                 if (forexSellingStr == null || forexSellingStr.isBlank()) {
                     forexSellingStr = getElementText(elem, "BanknoteSelling");
-                }
-                if (forexBuyingStr == null || forexBuyingStr.isBlank()) {
-                    forexBuyingStr = getElementText(elem, "BanknoteBuying");
                 }
 
                 if (forexSellingStr != null && !forexSellingStr.isBlank()) {
                     try {
                         BigDecimal forexSelling = new BigDecimal(forexSellingStr.trim());
-                        BigDecimal forexBuying = (forexBuyingStr != null && !forexBuyingStr.isBlank())
-                                ? new BigDecimal(forexBuyingStr.trim())
-                                : forexSelling;
-
-                        // Birim çarpanı (Örn: JPY için Unit = 100)
                         String unitStr = getElementText(elem, "Unit");
                         if (unitStr != null && !unitStr.isBlank()) {
                             BigDecimal unit = new BigDecimal(unitStr.trim());
                             if (unit.compareTo(BigDecimal.ONE) > 0) {
-                                forexSelling = forexSelling.divide(unit, 6, java.math.RoundingMode.HALF_UP);
-                                forexBuying = forexBuying.divide(unit, 6, java.math.RoundingMode.HALF_UP);
+                                forexSelling = forexSelling.divide(unit, 6, RoundingMode.HALF_UP);
                             }
                         }
 
-                        // Resmi fon değerlemesinde 'ForexSelling' (Döviz Satış Kuru) esastır.
-                        // TCMB günlük tek bülten olduğu için dünkü kapanış bilinmediğinde değişim
-                        // 0'dır.
                         MarketPriceDto dto = MarketPriceDto.of(code, forexSelling, forexSelling, PROVIDER_NAME);
                         rates.put(code.toUpperCase(Locale.ROOT), dto);
-
                     } catch (NumberFormatException nfe) {
                         log.trace("[{}] '{}' için fiyat parse edilemedi: {}", PROVIDER_NAME, code, forexSellingStr);
                     }
@@ -249,13 +231,10 @@ public class TcmbPriceProvider implements PriceProvider {
         return null;
     }
 
-    /**
-     * Sembolü TCMB para birimi koduna dönüştürür.
-     * Örn: "USDTRY", "USD/TRY", "USDTRY=X", "USD" -> "USD"
-     */
     private String normalizeSymbol(String symbol) {
-        if (symbol == null)
+        if (symbol == null) {
             return "";
+        }
         String s = symbol.trim().toUpperCase(Locale.ROOT);
         if (s.endsWith("=X")) {
             s = s.substring(0, s.length() - 2);

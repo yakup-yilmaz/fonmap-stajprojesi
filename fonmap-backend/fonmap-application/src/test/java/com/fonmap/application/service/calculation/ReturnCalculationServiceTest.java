@@ -30,8 +30,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.*;
 
 /**
- * ReturnCalculationServiceTest — Seans İçi Getiri Motoru Matematiksel ve Birim Testleri
- * ======================================================================================
+ * {@link ReturnCalculationService} seans içi getiri ve kapsama birim testleri.
  */
 @ExtendWith(MockitoExtension.class)
 class ReturnCalculationServiceTest {
@@ -148,7 +147,6 @@ class ReturnCalculationServiceTest {
         when(weightDriftService.getOrCalculateEffectiveWeights(eq(snapshot), anyList(), any(LocalDate.class)))
                 .thenReturn(driftMap);
 
-        // THYAO: +%2.00, KCHOL: +%1.00
         MarketPriceDto thyaoPrice = MarketPriceDto.builder()
                 .symbol("THYAO")
                 .currentPrice(new BigDecimal("300.0"))
@@ -165,7 +163,6 @@ class ReturnCalculationServiceTest {
                 "KCHOL", kcholPrice
         ));
 
-        // Dünkü TEFAS fiyatı: 10.0000 TL
         TefasFundDto tefasDto = TefasFundDto.builder()
                 .fundCode("THF")
                 .unitPrice(new BigDecimal("10.000000"))
@@ -215,7 +212,6 @@ class ReturnCalculationServiceTest {
         when(weightDriftService.getOrCalculateEffectiveWeights(eq(snapshot), anyList(), any(LocalDate.class)))
                 .thenReturn(driftMap);
 
-        // Fiyat servisi hiçbir fiyat dönmüyor (örn. borsa veri kesintisi)
         when(priceService.getPrices(anyList())).thenReturn(Collections.emptyMap());
 
         when(estimateRunRepository.save(any(EstimateRun.class))).thenAnswer(i -> {
@@ -234,7 +230,6 @@ class ReturnCalculationServiceTest {
         FundEstimateDto result = returnCalculationService.calculateAndSave("THF");
 
         assertThat(result).isNotNull();
-        // Hiçbir fiyat kapsanmadığı için coverageRatio = 0.0000
         assertThat(result.getCoverageRatio()).isEqualByComparingTo(BigDecimal.ZERO);
         assertThat(result.getConfidenceLevel()).isEqualTo(ConfidenceLevel.LOW);
     }
@@ -247,5 +242,72 @@ class ReturnCalculationServiceTest {
         assertThatThrownBy(() -> returnCalculationService.calculateAndSave("INVALID"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("bulunamadı");
+    }
+
+    @Test
+    @DisplayName("BOND varlığı repo faizi yerine r=0 (kapsanmayan) işlenmeli, short flag EstimateDetail'a yazılmalı ve outlier klemplenmeli")
+    @SuppressWarnings("unchecked")
+    void testCalculateAndSave_BondNeutralShortSavedAndOutlierFlagged() {
+        Instrument bond = Instrument.builder()
+                .id(4L)
+                .ticker("TRT120826T16")
+                .title("Devlet Tahvili")
+                .assetClass(AssetClass.BOND)
+                .build();
+
+        Holding bondHolding = Holding.builder()
+                .id(UUID.randomUUID())
+                .snapshot(snapshot)
+                .instrument(bond)
+                .weightRatio(new BigDecimal("0.2000"))
+                .isShort(false)
+                .build();
+
+        Holding shortThyao = Holding.builder()
+                .id(UUID.randomUUID())
+                .snapshot(snapshot)
+                .instrument(thyaoHolding.getInstrument())
+                .weightRatio(new BigDecimal("0.8000"))
+                .isShort(true)
+                .build();
+
+        when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
+        when(fundSnapshotRepository.findLatestByFundCode(eq("THF"), any(PageRequest.class))).thenReturn(List.of(snapshot));
+        when(holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId())).thenReturn(List.of(bondHolding, shortThyao));
+        when(weightDriftService.getOrCalculateEffectiveWeights(eq(snapshot), anyList(), any(LocalDate.class)))
+                .thenReturn(Map.of(
+                        bondHolding.getId(), new BigDecimal("0.2000"),
+                        shortThyao.getId(), new BigDecimal("0.8000")
+                ));
+
+        // THYAO -%20 düşüş -> short 0.80 * +0.20 = +%16 (> %12 eşiği -> +%10 klemp + isOutlierClamped=true)
+        when(priceService.getPrices(List.of("THYAO"))).thenReturn(Map.of(
+                "THYAO", MarketPriceDto.builder().symbol("THYAO").dailyChangeRatio(new BigDecimal("-0.200000")).build()
+        ));
+        when(tefasClient.fetchLatestFundPrice("THF")).thenReturn(Optional.empty());
+        when(estimateRunRepository.save(any(EstimateRun.class))).thenAnswer(i -> {
+            EstimateRun run = i.getArgument(0);
+            run.setId(UUID.randomUUID());
+            return run;
+        });
+
+        org.mockito.ArgumentCaptor<List<EstimateDetail>> detailsCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+        FundEstimateDto result = returnCalculationService.calculateAndSave("THF");
+
+        verify(estimateDetailRepository).saveAll(detailsCaptor.capture());
+        List<EstimateDetail> savedDetails = detailsCaptor.getValue();
+
+        assertThat(result.isOutlierClamped()).isTrue();
+        assertThat(result.getEstimatedReturn()).isEqualByComparingTo("0.100000");
+        assertThat(result.getConfidenceLevel()).isEqualTo(ConfidenceLevel.LOW);
+        assertThat(result.getCoverageRatio()).isEqualByComparingTo("0.8000");
+
+        EstimateDetail bondDetail = savedDetails.stream()
+                .filter(d -> d.getInstrument().getTicker().equals("TRT120826T16")).findFirst().orElseThrow();
+        EstimateDetail shortDetail = savedDetails.stream()
+                .filter(d -> d.getInstrument().getTicker().equals("THYAO")).findFirst().orElseThrow();
+
+        assertThat(bondDetail.getAssetReturn()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(shortDetail.getIsShort()).isTrue();
     }
 }

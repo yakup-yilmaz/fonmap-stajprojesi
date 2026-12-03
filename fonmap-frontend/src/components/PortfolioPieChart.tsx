@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useSyncExternalStore } from 'react';
 import {
   PieChart,
   Pie,
@@ -12,38 +12,42 @@ import {
 
 interface AssetAllocationItem {
   name: string;
-  value: number; // Yüzde, örn: 79.18
+  value: number; // Yüzde (0 - 100)
   amountTl?: number;
   color: string;
 }
 
 interface PortfolioPieChartProps {
-  stockRatio?: number;
-  viopCashRatio?: number;
-  totalNetAssetValue?: number;
+  stockRatio?: number | null;
+  viopCashRatio?: number | null;
+  totalNetAssetValue?: number | null;
 }
 
 const COLORS = [
   '#10b981', // Hisse Senedi (Zümrüt Yeşili)
   '#6366f1', // VİOP Nakit Teminat (İndigo)
-  '#f59e0b', // Ters Repo / Para Piyasası (Amber)
-  '#06b6d4', // Özel Sektör Bonosu (Camgöbeği)
-  '#ec4899', // Diğer Fon Katılma Payları (Pembe)
+  '#f59e0b', // Ters Repo / Para Piyasası & Diğer (Amber)
 ];
+
+function toPercentage(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  // Backend 0..1 oran döner (ör. 0.85 -> %85). Güvenlik için >1 gelirse yüzde kabul edilir.
+  const pct = raw <= 1 ? raw * 100 : raw;
+  return Math.min(100, Math.max(0, pct));
+}
 
 export default function PortfolioPieChart({
   stockRatio,
   viopCashRatio,
   totalNetAssetValue,
 }: PortfolioPieChartProps) {
-  const [isMounted, setIsMounted] = useState(false);
+  const isMounted = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false
+  );
 
-  useEffect(() => {
-    setIsMounted(true);
-  }, []);
-
-  // Gerçek dağılım verisi yoksa uydurma değer çizilmez.
-  if (stockRatio == null || viopCashRatio == null || totalNetAssetValue == null) {
+  if (stockRatio == null || totalNetAssetValue == null) {
     return (
       <div className="flex h-72 items-center justify-center rounded-2xl border border-slate-800 bg-slate-900/50 text-xs text-slate-500">
         Portföy dağılım verisi henüz mevcut değil.
@@ -51,35 +55,44 @@ export default function PortfolioPieChart({
     );
   }
 
-  const safeStockRatio = Number(stockRatio);
-  const safeViopRatio = Number(viopCashRatio);
-  const safeTnv = Number(totalNetAssetValue);
+  const stockPct = toPercentage(Number(stockRatio));
+  const viopPct = toPercentage(Number(viopCashRatio ?? 0));
+  const safeTnv = Number.isFinite(Number(totalNetAssetValue)) ? Number(totalNetAssetValue) : 0;
 
-  // Portföy varlık dağılım verisini hazırla
-  const otherRatio = Math.max(0, 100 - (safeStockRatio + safeViopRatio));
+  const otherPct = Math.max(0, 100 - (stockPct + viopPct));
 
-  const data: AssetAllocationItem[] = [
-    {
+  const data: AssetAllocationItem[] = [];
+  if (stockPct > 0.05) {
+    data.push({
       name: 'BIST Hisse Senetleri',
-      value: Number(safeStockRatio.toFixed(2)),
-      amountTl: (safeTnv * safeStockRatio) / 100,
+      value: Number(stockPct.toFixed(2)),
+      amountTl: (safeTnv * stockPct) / 100,
       color: COLORS[0],
-    },
-    {
+    });
+  }
+  if (viopPct > 0.05) {
+    data.push({
       name: 'Takasbank VİOP Nakit Teminatı',
-      value: Number(safeViopRatio.toFixed(2)),
-      amountTl: (safeTnv * safeViopRatio) / 100,
+      value: Number(viopPct.toFixed(2)),
+      amountTl: (safeTnv * viopPct) / 100,
       color: COLORS[1],
-    },
-  ];
-
-  if (otherRatio > 0.05) {
+    });
+  }
+  if (otherPct > 0.05) {
     data.push({
       name: 'Ters Repo & Diğer Likit',
-      value: Number(otherRatio.toFixed(2)),
-      amountTl: (safeTnv * otherRatio) / 100,
+      value: Number(otherPct.toFixed(2)),
+      amountTl: (safeTnv * otherPct) / 100,
       color: COLORS[2],
     });
+  }
+
+  if (data.length === 0) {
+    return (
+      <div className="flex h-72 items-center justify-center rounded-2xl border border-slate-800 bg-slate-900/50 text-xs text-slate-500">
+        Portföy dağılım oranı hesaplanamadı.
+      </div>
+    );
   }
 
   if (!isMounted) {
@@ -90,11 +103,11 @@ export default function PortfolioPieChart({
     );
   }
 
-  const formatCurrency = (val?: number) => {
-    if (!val) return '0 ₺';
+  const formatCurrency = (val?: number | null) => {
+    if (val == null || !Number.isFinite(val) || val === 0) return '0 ₺';
     if (val >= 1e9) return `${(val / 1e9).toFixed(2)} Milyar ₺`;
     if (val >= 1e6) return `${(val / 1e6).toFixed(2)} Milyon ₺`;
-    return `${val.toLocaleString('tr-TR')} ₺`;
+    return `${val.toLocaleString('tr-TR', { maximumFractionDigits: 0 })} ₺`;
   };
 
   return (
@@ -113,7 +126,7 @@ export default function PortfolioPieChart({
             Toplam Portföy (TNV)
           </span>
           <p className="font-mono text-xs font-bold text-emerald-400">
-            {formatCurrency(totalNetAssetValue)}
+            {formatCurrency(safeTnv)}
           </p>
         </div>
       </div>
@@ -127,7 +140,7 @@ export default function PortfolioPieChart({
               cy="50%"
               innerRadius={55}
               outerRadius={80}
-              paddingAngle={4}
+              paddingAngle={data.length > 1 ? 4 : 0}
               dataKey="value"
             >
               {data.map((entry, index) => (
@@ -151,7 +164,7 @@ export default function PortfolioPieChart({
                       <p className="font-mono text-sm font-bold text-emerald-400 mt-1">
                         %{item.value.toFixed(2)}
                       </p>
-                      {item.amountTl && (
+                      {item.amountTl != null && item.amountTl > 0 && (
                         <p className="font-mono text-[11px] text-slate-400 mt-0.5">
                           {formatCurrency(item.amountTl)}
                         </p>
@@ -163,11 +176,15 @@ export default function PortfolioPieChart({
               }}
             />
             <Legend
-              formatter={(value, entry: any) => (
-                <span className="text-xs text-slate-300 font-medium ml-1">
-                  {value} (%{entry.payload.value})
-                </span>
-              )}
+              formatter={(value, entry) => {
+                const itemPayload = entry?.payload as AssetAllocationItem | undefined;
+                const pct = itemPayload?.value != null ? itemPayload.value.toFixed(2) : '0.00';
+                return (
+                  <span className="text-xs text-slate-300 font-medium ml-1">
+                    {value} (%{pct})
+                  </span>
+                );
+              }}
             />
           </PieChart>
         </ResponsiveContainer>

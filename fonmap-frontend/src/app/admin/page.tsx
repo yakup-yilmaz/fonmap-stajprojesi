@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   ShieldCheck,
   Plus,
@@ -11,8 +11,6 @@ import {
   FileText,
   Layers,
   Database,
-  Search,
-  ExternalLink,
   Loader2,
   Sparkles,
   Clock,
@@ -21,15 +19,20 @@ import {
   Check,
   History,
   Zap,
+  Trash2,
+  RotateCcw,
+  Archive,
 } from 'lucide-react';
 import NewFundModal from '@/components/NewFundModal';
 import BacktestToleranceMatrix from '@/components/BacktestToleranceMatrix';
 import KapScanTerminalModal from '@/components/KapScanTerminalModal';
 import FundReportHistoryModal from '@/components/FundReportHistoryModal';
 import PdfPreviewModal from '@/components/PdfPreviewModal';
+import DeleteFundModal from '@/components/DeleteFundModal';
 import {
-  fetchActiveFunds,
-  triggerAutoDiscovery,
+  fetchAdminFunds,
+  deleteFund,
+  restoreFund,
   uploadPdfReport,
   fetchPendingAliases,
   approveAlias,
@@ -41,107 +44,54 @@ import { Fund, PendingAlias, BacktestReport, BatchBacktestResult } from '@/types
 
 export default function AdminPage() {
   const [funds, setFunds] = useState<Fund[]>([]);
+  const [archivedFunds, setArchivedFunds] = useState<Fund[]>([]);
   const [pendingAliases, setPendingAliases] = useState<PendingAlias[]>([]);
   const [selectedBacktestFund, setSelectedBacktestFund] = useState<string>('');
-  const [backtestReport, setBacktestReport] = useState<BacktestReport | null>(null);
+  const [backtestState, setBacktestState] = useState<{
+    fundCode: string;
+    report: BacktestReport | null;
+    loaded: boolean;
+  }>({ fundCode: '', report: null, loaded: true });
+  const backtestReport =
+    selectedBacktestFund && backtestState.fundCode === selectedBacktestFund
+      ? backtestState.report
+      : null;
+  const isBacktestLoading =
+    Boolean(selectedBacktestFund) &&
+    (backtestState.fundCode !== selectedBacktestFund || !backtestState.loaded);
   const [isRunningAllBacktests, setIsRunningAllBacktests] = useState(false);
   const [batchBacktestSummary, setBatchBacktestSummary] = useState<BatchBacktestResult | null>(null);
 
-  // Modal ve Form Durumları
   const [isNewFundModalOpen, setIsNewFundModalOpen] = useState(false);
   const [terminalFundCode, setTerminalFundCode] = useState<string | null>(null);
   const [historyModalFund, setHistoryModalFund] = useState<{ code: string; title: string } | null>(null);
   const [pdfPreviewModal, setPdfPreviewModal] = useState<{ fundCode: string; file: File } | null>(null);
   const [isUploadingPdf, setIsUploadingPdf] = useState(false);
+  const [pdfUploadError, setPdfUploadError] = useState<string | null>(null);
+  const [deleteModalState, setDeleteModalState] = useState<{ fund: Fund; initialMode: 'soft' | 'hard' } | null>(null);
+  const [isDeletingFund, setIsDeletingFund] = useState(false);
+  const [deleteFundError, setDeleteFundError] = useState<string | null>(null);
+  const [restoringCode, setRestoringCode] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'FUNDS' | 'TOLERANCE' | 'ALIASES'>('FUNDS');
-  const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({});
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [isRunningBacktest, setIsRunningBacktest] = useState<boolean>(false);
-  const [isBacktestLoading, setIsBacktestLoading] = useState<boolean>(false);
 
-  const handleCopyHash = (hash: string) => {
-    navigator.clipboard.writeText(hash);
-    setCopiedHash(hash);
-    setTimeout(() => setCopiedHash(null), 2000);
-  };
-
-  const handleRunBacktest = async (code: string) => {
-    try {
-      setIsRunningBacktest(true);
-      setStatusMessage(null);
-      const res = await triggerBacktestRun(code);
-      if (res) {
-        setBacktestReport(res);
-        setStatusMessage({
-          type: 'success',
-          text: `'${code}' için geriye dönük test (Backtest) başarıyla çalıştırıldı! (${res.totalDays} iş günü simüle edildi, MAE: %${(res.mae * 100).toFixed(4)})`,
-        });
-      }
-    } catch (err: any) {
-      console.error('Backtest çalıştırma hatası:', err);
-      setStatusMessage({
-        type: 'error',
-        text: `Backtest çalıştırılırken hata: ${err.message}`,
-      });
-    } finally {
-      setIsRunningBacktest(false);
-    }
-  };
-
-  const handleRunAllBacktests = async () => {
-    try {
-      setIsRunningAllBacktests(true);
-      setStatusMessage(null);
-      const res = await triggerRunAllBacktests();
-      setBatchBacktestSummary(res);
-      setStatusMessage({
-        type: 'success',
-        text: `🚀 Toplu Backtest Başarıyla Tamamlandı! Toplam: ${res.totalFunds} fon (${res.successfulFunds} Başarılı, ${res.failedFunds} Hatalı) — Süre: ${(res.executionTimeMs / 1000).toFixed(1)} sn. Tüm ortak varlıklar ve karneler önbelleğe işlendi.`,
-      });
-      // Seçili fonun güncel karnesini yeniden çek
-      const updated = await fetchBacktestReport(selectedBacktestFund);
-      if (updated) setBacktestReport(updated);
-    } catch (err: any) {
-      console.error('Toplu backtest hatası:', err);
-      setStatusMessage({
-        type: 'error',
-        text: `Toplu backtest çalıştırılırken hata: ${err.message}`,
-      });
-    } finally {
-      setIsRunningAllBacktests(false);
-    }
-  };
-
-  useEffect(() => {
-    loadAdminData();
-  }, []);
-
-  useEffect(() => {
-    if (!selectedBacktestFund) return;
-    setIsBacktestLoading(true);
-    fetchBacktestReport(selectedBacktestFund)
-      .then((res) => {
-        setBacktestReport(res);
-      })
-      .catch((err) => {
-        console.warn('Backtest raporu alınırken hata:', err);
-      })
-      .finally(() => {
-        setIsBacktestLoading(false);
-      });
-  }, [selectedBacktestFund]);
-
-  const loadAdminData = async () => {
+  const loadAdminData = useCallback(async () => {
     try {
       const [fundsData, aliasData] = await Promise.all([
-        fetchActiveFunds(),
+        fetchAdminFunds(true),
         fetchPendingAliases(),
       ]);
-      if (fundsData && fundsData.length > 0) {
-        setFunds(fundsData);
-        setSelectedBacktestFund((prev) => (prev && fundsData.some(f => f.code === prev) ? prev : fundsData[0].code));
-      }
+      const allFunds = fundsData ?? [];
+      const active = allFunds.filter((f) => !f.deletedAt && f.isActive);
+      const archived = allFunds.filter((f) => Boolean(f.deletedAt) || !f.isActive);
+
+      setFunds(active);
+      setArchivedFunds(archived);
+      setSelectedBacktestFund((prev) =>
+        prev && active.some((f) => f.code === prev) ? prev : (active[0]?.code ?? '')
+      );
       if (aliasData) setPendingAliases(aliasData);
     } catch (err) {
       console.warn('Admin verileri yüklenirken hata:', err);
@@ -150,60 +100,179 @@ export default function AdminPage() {
         text: 'Fon listesi alınamadı: sunucuya ulaşılamıyor.',
       });
     }
+  }, []);
+
+  const handleCopyHash = (hash: string) => {
+    navigator.clipboard.writeText(hash);
+    setCopiedHash(hash);
+    setTimeout(() => setCopiedHash(null), 2000);
   };
 
-  // 1. KAP Otomatik Keşif Tetikleme
-  const handleAutoDiscover = async (code: string) => {
+  const handleRunBacktest = async (code: string) => {
+    if (!code) return;
     try {
-      setActionLoading((prev) => ({ ...prev, [code]: true }));
+      setIsRunningBacktest(true);
       setStatusMessage(null);
-      const res = await triggerAutoDiscovery(code);
-      setStatusMessage({
-        type: 'success',
-        text: `'${code}' için en son KAP raporu başarıyla çekildi ve ayrıştırıldı! (Snapshot: ${res.snapshotDate})`,
-      });
-      loadAdminData();
-    } catch (err: any) {
+      const res = await triggerBacktestRun(code, undefined, undefined, true);
+      if (res) {
+        setBacktestState({ fundCode: code, report: res, loaded: true });
+        if (res.status === 'NO_DATA' || res.totalDays === 0) {
+          setStatusMessage({
+            type: 'error',
+            text: res.message || `'${code}' için simüle edilebilir TEFAS kapanış veya snapshot verisi bulunamadı.`,
+          });
+        } else {
+          setStatusMessage({
+            type: 'success',
+            text: `'${code}' için geriye dönük test (Backtest) başarıyla çalıştırıldı! (${res.totalDays} iş günü simüle edildi, MAE: %${(res.mae * 100).toFixed(4)})`,
+          });
+        }
+      }
+    } catch (err: unknown) {
+      console.error('Backtest çalıştırma hatası:', err);
+      const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
       setStatusMessage({
         type: 'error',
-        text: `'${code}' KAP keşfi başarısız: ${err?.message || 'Bilinmeyen hata'}`,
+        text: `Backtest çalıştırılırken hata: ${message}`,
       });
     } finally {
-      setActionLoading((prev) => ({ ...prev, [code]: false }));
+      setIsRunningBacktest(false);
     }
   };
 
-  // 2. Manuel PDF Seçimi -> Dry-Run Önizleme Modalı Açılır
+  const handleRunAllBacktests = async () => {
+    if (funds.length === 0) return;
+    try {
+      setIsRunningAllBacktests(true);
+      setStatusMessage(null);
+      const res = await triggerRunAllBacktests(true);
+      setBatchBacktestSummary(res);
+      setStatusMessage({
+        type: 'success',
+        text: `Toplu Backtest Tamamlandı! Toplam: ${res.totalFunds} fon (${res.successfulFunds} Başarılı, ${res.failedFunds} Hatalı) — Süre: ${(res.executionTimeMs / 1000).toFixed(1)} sn.`,
+      });
+      if (selectedBacktestFund) {
+        const updated = await fetchBacktestReport(selectedBacktestFund);
+        setBacktestState({ fundCode: selectedBacktestFund, report: updated, loaded: true });
+      }
+    } catch (err: unknown) {
+      console.error('Toplu backtest hatası:', err);
+      const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
+      setStatusMessage({
+        type: 'error',
+        text: `Toplu backtest çalıştırılırken hata: ${message}`,
+      });
+    } finally {
+      setIsRunningAllBacktests(false);
+    }
+  };
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadAdminData();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadAdminData]);
+
+  useEffect(() => {
+    if (!selectedBacktestFund) {
+      return;
+    }
+    let isCancelled = false;
+    fetchBacktestReport(selectedBacktestFund)
+      .then((res) => {
+        if (!isCancelled) {
+          setBacktestState({ fundCode: selectedBacktestFund, report: res, loaded: true });
+        }
+      })
+      .catch((err) => {
+        console.warn('Backtest raporu alınırken hata:', err);
+        if (!isCancelled) {
+          setBacktestState({ fundCode: selectedBacktestFund, report: null, loaded: true });
+        }
+      });
+    return () => {
+      isCancelled = true;
+    };
+  }, [selectedBacktestFund]);
+
+  const handleConfirmDeleteFund = async (code: string, mode: 'soft' | 'hard') => {
+    try {
+      setIsDeletingFund(true);
+      setDeleteFundError(null);
+      setStatusMessage(null);
+      const res = await deleteFund(code, mode);
+      setStatusMessage({
+        type: 'success',
+        text: res.message || (mode === 'hard' ? `'${code}' kalıcı olarak silindi.` : `'${code}' arşivlendi.`),
+      });
+      setDeleteModalState(null);
+      await loadAdminData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Fon silme/arşivleme işlemi başarısız oldu.';
+      setDeleteFundError(msg);
+      setStatusMessage({ type: 'error', text: msg });
+    } finally {
+      setIsDeletingFund(false);
+    }
+  };
+
+  const handleRestoreFund = async (code: string) => {
+    try {
+      setRestoringCode(code);
+      setStatusMessage(null);
+      const res = await restoreFund(code);
+      setStatusMessage({
+        type: 'success',
+        text: res.message || `'${code}' başarıyla geri yüklendi.`,
+      });
+      await loadAdminData();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
+      setStatusMessage({
+        type: 'error',
+        text: `Fon geri yüklenemedi: ${message}`,
+      });
+    } finally {
+      setRestoringCode(null);
+    }
+  };
+
   const handleFileSelect = (code: string, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPdfUploadError(null);
     setPdfPreviewModal({ fundCode: code, file });
     e.target.value = '';
   };
 
-  // 2.B Dry-Run Onaylandıktan Sonra Asıl Yükleme
   const handleConfirmUpload = async (code: string, file: File) => {
     try {
       setIsUploadingPdf(true);
+      setPdfUploadError(null);
       setStatusMessage(null);
       const res = await uploadPdfReport(code, file);
+      const stockPct = ((res.stockRatio ?? 0) * 100).toFixed(1);
       setStatusMessage({
         type: 'success',
-        text: `'${code}' için yüklenen PDF doğrulandı ve başarıyla sisteme kaydedildi! (Hisse Oranı: %${res.stockRatio})`,
+        text: res.alreadyImported
+          ? res.message || `'${code}' için bu PDF zaten sistemde kayıtlı (${res.snapshotDate}).`
+          : `'${code}' için yüklenen PDF doğrulandı ve sisteme kaydedildi! (Dönem: ${res.snapshotDate}, Hisse: %${stockPct})`,
       });
       setPdfPreviewModal(null);
       loadAdminData();
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Ayrıştırılamadı';
+      setPdfUploadError(msg);
       setStatusMessage({
         type: 'error',
-        text: `PDF yükleme hatası: ${err?.message || 'Ayrıştırılamadı'}`,
+        text: `PDF yükleme hatası: ${msg}`,
       });
     } finally {
       setIsUploadingPdf(false);
     }
   };
 
-  // 3. Hisse Eşleme Onaylama
   const handleApproveAlias = async (id: number) => {
     try {
       await approveAlias(id);
@@ -212,17 +281,17 @@ export default function AdminPage() {
         type: 'success',
         text: `Hisse eşleşmesi (ID: ${id}) başarıyla onaylandı ve sözlüğe kaydedildi.`,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
       setStatusMessage({
         type: 'error',
-        text: `Eşleşme onaylanırken hata oluştu: ${err?.message}`,
+        text: `Eşleşme onaylanırken hata oluştu: ${message}`,
       });
     }
   };
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 space-y-8">
-      {/* ÜST BAŞLIK VE YENİ FON EKLE BUTONU */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1.5">
@@ -239,7 +308,6 @@ export default function AdminPage() {
           </p>
         </div>
 
-        {/* 7 FON DIŞINDA YENİ FON EKLEME BUTONU */}
         <button
           onClick={() => setIsNewFundModalOpen(true)}
           className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 px-5 py-3 text-xs font-bold text-white shadow-lg shadow-emerald-600/30 transition-all hover:scale-105"
@@ -249,14 +317,12 @@ export default function AdminPage() {
         </button>
       </div>
 
-      {/* GERİ BİLDİRİM BİLDİRİMİ */}
       {statusMessage && (
         <div
-          className={`rounded-2xl p-4 text-xs font-semibold flex items-center justify-between border ${
-            statusMessage.type === 'success'
+          className={`rounded-2xl p-4 text-xs font-semibold flex items-center justify-between border ${statusMessage.type === 'success'
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
               : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
-          }`}
+            }`}
         >
           <span>{statusMessage.text}</span>
           <button
@@ -268,7 +334,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ADMIN KPI ÖZET KARTLARI */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="glass-card rounded-2xl p-4 border border-slate-800">
           <span className="text-[11px] font-semibold uppercase text-slate-400">
@@ -312,15 +377,13 @@ export default function AdminPage() {
         </div>
       </div>
 
-      {/* SEKMELER */}
       <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
         <button
           onClick={() => setActiveTab('FUNDS')}
-          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${
-            activeTab === 'FUNDS'
+          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${activeTab === 'FUNDS'
               ? 'bg-slate-800 text-emerald-400 border border-slate-700'
               : 'text-slate-400 hover:bg-slate-900 hover:text-white'
-          }`}
+            }`}
         >
           <Database className="h-4 w-4" />
           <span>Fonlar & KAP Otomasyonu</span>
@@ -328,11 +391,10 @@ export default function AdminPage() {
 
         <button
           onClick={() => setActiveTab('TOLERANCE')}
-          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${
-            activeTab === 'TOLERANCE'
+          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${activeTab === 'TOLERANCE'
               ? 'bg-slate-800 text-emerald-400 border border-slate-700'
               : 'text-slate-400 hover:bg-slate-900 hover:text-white'
-          }`}
+            }`}
         >
           <Layers className="h-4 w-4" />
           <span>Kategori Tolerans Matrisi & Karne</span>
@@ -340,19 +402,16 @@ export default function AdminPage() {
 
         <button
           onClick={() => setActiveTab('ALIASES')}
-          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${
-            activeTab === 'ALIASES'
+          className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all ${activeTab === 'ALIASES'
               ? 'bg-slate-800 text-emerald-400 border border-slate-700'
               : 'text-slate-400 hover:bg-slate-900 hover:text-white'
-          }`}
+            }`}
         >
           <FileText className="h-4 w-4" />
           <span>Hisse Eşleme Sözlüğü ({pendingAliases.length})</span>
         </button>
       </div>
 
-      {/* 1. SEKME: FON LİSTESİ VE TEK TIKLA KAP KEŞFİ */}
-      {/* 1. SEKME: FON LİSTESİ VE TEK TIKLA KAP KEŞFİ */}
       {activeTab === 'FUNDS' && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 backdrop-blur-md">
           <div className="flex items-center justify-between mb-4">
@@ -381,18 +440,30 @@ export default function AdminPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 font-mono">
+                {funds.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-12 px-4 text-center font-sans">
+                      <p className="text-sm font-semibold text-slate-300">
+                        Henüz takip edilen fon bulunmuyor.
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        Sağ üstteki &quot;Yeni Fon Ekle&quot; butonuyla TEFAS ve KAP üzerinden ilk fonunuzu ekleyebilirsiniz.
+                      </p>
+                    </td>
+                  </tr>
+                )}
                 {funds.map((fund) => {
                   const hasReport = !!(fund.reportDate || fund.latestSnapshotDate);
                   const reportDateFormatted = fund.reportDate || fund.latestSnapshotDate || '—';
                   const downloadedAtFormatted = fund.reportDownloadedAt
                     ? new Date(fund.reportDownloadedAt).toLocaleString('tr-TR', {
-                        day: '2-digit',
-                        month: '2-digit',
-                        year: 'numeric',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })
                     : '—';
 
                   const shortSha = fund.reportSha256
@@ -403,7 +474,6 @@ export default function AdminPage() {
 
                   return (
                     <tr key={fund.code} className="hover:bg-slate-800/30 transition-colors">
-                      {/* 1. KOD VE ADI */}
                       <td className="py-3.5 px-3 font-sans">
                         <div className="flex items-center gap-2">
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-xs font-bold text-emerald-400 font-mono border border-slate-700">
@@ -420,12 +490,10 @@ export default function AdminPage() {
                         </div>
                       </td>
 
-                      {/* 2. YÖNETİCİ */}
                       <td className="py-3.5 px-3 font-sans text-slate-400 truncate max-w-[150px]">
                         {fund.manager}
                       </td>
 
-                      {/* 3. RAPOR DÖNEMİ */}
                       <td className="py-3.5 px-3 font-sans">
                         {hasReport ? (
                           <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500/10 px-2.5 py-1 text-xs font-semibold text-indigo-400 border border-indigo-500/20">
@@ -440,7 +508,6 @@ export default function AdminPage() {
                         )}
                       </td>
 
-                      {/* 4. İNDİRİLME ZAMANI */}
                       <td className="py-3.5 px-3 font-mono text-[11px] text-slate-300">
                         {downloadedAtFormatted !== '—' ? (
                           <span className="inline-flex items-center gap-1.5 text-slate-300">
@@ -452,7 +519,6 @@ export default function AdminPage() {
                         )}
                       </td>
 
-                      {/* 5. SHA-256 VE KAYNAK */}
                       <td className="py-3.5 px-3 font-sans">
                         {fund.reportSha256 ? (
                           <div className="space-y-1">
@@ -475,7 +541,9 @@ export default function AdminPage() {
                             <span className="inline-block text-[10px] text-emerald-400/90 font-medium">
                               {fund.reportSource && fund.reportSource.includes('MANUAL')
                                 ? '• Manuel Yükleme'
-                                : '• KAP Otomasyonu (Canlı)'}
+                                : fund.reportSource && fund.reportSource.includes('DISK_FILE')
+                                  ? '• Yerel Arşiv (Disk)'
+                                  : '• KAP Otomasyonu (Canlı)'}
                             </span>
                           </div>
                         ) : (
@@ -483,7 +551,6 @@ export default function AdminPage() {
                         )}
                       </td>
 
-                      {/* 6. PORTFÖY ÖZETİ (TNV & HİSSE) */}
                       <td className="py-3.5 px-3 font-mono">
                         {hasReport ? (
                           <div>
@@ -501,10 +568,8 @@ export default function AdminPage() {
                         )}
                       </td>
 
-                      {/* 7. AKSİYONLAR */}
                       <td className="py-3.5 px-3 text-right font-sans">
                         <div className="flex items-center justify-end gap-1.5">
-                          {/* DOSYA VE RAPOR GEÇMİŞİ ARŞİVİ BUTONU */}
                           <button
                             onClick={() => setHistoryModalFund({ code: fund.code, title: fund.title })}
                             className="flex items-center gap-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 border border-indigo-500/30 px-2.5 py-1.5 text-[11px] font-bold transition-all hover:scale-105"
@@ -514,16 +579,14 @@ export default function AdminPage() {
                             <span>Dosya Geçmişi</span>
                           </button>
 
-                          {/* TEK TIKLA KAP'TAN OTOMATİK İNDİR VE CANLI TERMİNAL LOGU BUTONU */}
                           <button
                             onClick={() => setTerminalFundCode(fund.code)}
                             className="flex items-center gap-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-white shadow-md transition-all hover:scale-105"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
-                            <span>KAP'ı Canlı Tara</span>
+                            <span>KAP&apos;ı Canlı Tara</span>
                           </button>
 
-                          {/* MANUEL PDF YÜKLEME FALLBACK */}
                           <label className="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-slate-700 hover:text-white transition-colors flex items-center gap-1">
                             <Upload className="h-3 w-3 text-slate-400" />
                             <span>PDF Yükle</span>
@@ -534,6 +597,18 @@ export default function AdminPage() {
                               onChange={(e) => handleFileSelect(fund.code, e)}
                             />
                           </label>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteFundError(null);
+                              setDeleteModalState({ fund, initialMode: 'soft' });
+                            }}
+                            title="Fonu Arşivle veya Kalıcı Sil"
+                            className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-400 hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -542,10 +617,100 @@ export default function AdminPage() {
               </tbody>
             </table>
           </div>
+
+          {archivedFunds.length > 0 && (
+            <div className="mt-8 pt-6 border-t border-slate-800/80">
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <Archive className="h-4 w-4 text-amber-400" />
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                    Arşivlenen Fonlar ({archivedFunds.length})
+                  </h4>
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  Bu fonlar anlık tahmin panelinde (vitrinde) gösterilmez.
+                </span>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-950/50">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <th className="py-2.5 px-3">Kod & Fon Adı</th>
+                      <th className="py-2.5 px-3">Yönetici Şirket</th>
+                      <th className="py-2.5 px-3">Arşivlenme Zamanı</th>
+                      <th className="py-2.5 px-3 text-right">İşlem</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {archivedFunds.map((fund) => {
+                      const deletedAtFormatted = fund.deletedAt
+                        ? new Date(fund.deletedAt).toLocaleString('tr-TR', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                        : 'Pasif';
+
+                      return (
+                        <tr key={fund.code} className="hover:bg-slate-900/60 transition-colors">
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-2">
+                              <span className="rounded bg-slate-800 px-2 py-0.5 text-xs font-bold text-amber-300 font-mono border border-slate-700">
+                                {fund.code}
+                              </span>
+                              <span className="font-medium text-slate-300 truncate max-w-[240px]">
+                                {fund.title}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-slate-400 truncate max-w-[180px]">
+                            {fund.manager}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-[11px] text-slate-400">
+                            {deletedAtFormatted}
+                          </td>
+                          <td className="py-3 px-3 text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleRestoreFund(fund.code)}
+                                disabled={restoringCode !== null}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/30 px-2.5 py-1.5 text-[11px] font-bold transition-colors disabled:opacity-50"
+                              >
+                                {restoringCode === fund.code ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                )}
+                                <span>Geri Yükle</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteFundError(null);
+                                  setDeleteModalState({ fund, initialMode: 'hard' });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-2.5 py-1.5 text-[11px] font-bold transition-colors"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Kalıcı Sil</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* 2. SEKME: KATEGORİ BAZLI DİNAMİK TOLERANS MATRİSİ & KARNE */}
       {activeTab === 'TOLERANCE' && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
@@ -565,10 +730,9 @@ export default function AdminPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {/* ⚡ Tekil Fon Backtest'i */}
               <button
                 onClick={() => handleRunBacktest(selectedBacktestFund)}
-                disabled={isRunningBacktest || isRunningAllBacktests}
+                disabled={!selectedBacktestFund || isRunningBacktest || isRunningAllBacktests}
                 className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-2 text-xs font-bold text-white transition-all hover:scale-105 disabled:opacity-50 disabled:scale-100"
               >
                 {isRunningBacktest ? (
@@ -579,15 +743,14 @@ export default function AdminPage() {
                 ) : (
                   <>
                     <Zap className="h-3.5 w-3.5 text-amber-300" />
-                    <span>⚡ Seçili Fonu Çalıştır</span>
+                    <span>Seçili Fonu Çalıştır</span>
                   </>
                 )}
               </button>
 
-              {/* 🚀 Tüm Fonların Backtest'ini Toplu Çalıştır Butonu */}
               <button
                 onClick={handleRunAllBacktests}
-                disabled={isRunningBacktest || isRunningAllBacktests}
+                disabled={funds.length === 0 || isRunningBacktest || isRunningAllBacktests}
                 className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 px-4 py-2 text-xs font-bold text-white shadow-lg shadow-emerald-900/30 transition-all hover:scale-105 disabled:opacity-50 disabled:scale-100"
               >
                 {isRunningAllBacktests ? (
@@ -605,7 +768,6 @@ export default function AdminPage() {
             </div>
           </div>
 
-          {/* Toplu Simülasyon Özeti Kartı */}
           {batchBacktestSummary && (
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
@@ -621,11 +783,10 @@ export default function AdminPage() {
                 {batchBacktestSummary.results.map((r) => (
                   <span
                     key={r.fundCode}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono text-[11px] ${
-                      r.status === 'SUCCESS' || r.status === 'INSUFFICIENT_HISTORY'
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono text-[11px] ${r.status === 'SUCCESS' || r.status === 'INSUFFICIENT_HISTORY'
                         ? 'bg-slate-900/80 border-emerald-500/30 text-emerald-300'
                         : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
-                    }`}
+                      }`}
                   >
                     <span className="font-bold">{r.fundCode}:</span>
                     <span>{r.totalDaysTested} Gün</span>
@@ -651,7 +812,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* 3. SEKME: ONAY BEKLEYEN KİRLİ HİSSE EŞLEME MASASI */}
       {activeTab === 'ALIASES' && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 backdrop-blur-md">
           <div className="mb-4">
@@ -659,7 +819,7 @@ export default function AdminPage() {
               KAP PDF Kirli Şirket Unvanı Eşleme Masası
             </h3>
             <p className="text-xs text-slate-400">
-              PDF'lerde standart dışı uzun şirket unvanları ile karşılaşıldığında sistemin
+              PDF&apos;lerde standart dışı uzun şirket unvanları ile karşılaşıldığında sistemin
               ürettiği öneriler. Bir kez onaylandığında sistem bu unvanı sonsuza dek tanır.
             </p>
           </div>
@@ -669,7 +829,7 @@ export default function AdminPage() {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    <th className="py-2.5 px-3">PDF'teki Ham Metin</th>
+                    <th className="py-2.5 px-3">PDF&apos;teki Ham Metin</th>
                     <th className="py-2.5 px-3">Eşleşen BIST Sembolü</th>
                     <th className="py-2.5 px-3">Kanonik Şirket Adı</th>
                     <th className="py-2.5 px-3">Benzerlik Skoru</th>
@@ -683,13 +843,13 @@ export default function AdminPage() {
                         {item.rawName}
                       </td>
                       <td className="py-3 px-3 font-bold text-emerald-400">
-                        {item.matchedTicker}
+                        {item.mappedTicker || '—'}
                       </td>
                       <td className="py-3 px-3 text-slate-400 font-sans">
-                        {item.matchedTitle}
+                        {item.mappedTitle || '—'}
                       </td>
                       <td className="py-3 px-3 text-indigo-400">
-                        %{((item.matchConfidence || 0.95) * 100).toFixed(0)}
+                        {item.confidence != null ? `%${(item.confidence * 100).toFixed(0)}` : '—'}
                       </td>
                       <td className="py-3 px-3 text-right font-sans">
                         <button
@@ -713,33 +873,32 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* YENİ FON EKLEME MODALI */}
       <NewFundModal
         isOpen={isNewFundModalOpen}
         onClose={() => setIsNewFundModalOpen(false)}
-        onSuccess={(newCode) => {
+        onSuccess={(newCode, message) => {
           setStatusMessage({
             type: 'success',
-            text: `'${newCode}' fonu sisteme başarıyla tanımlandı ve takibe alındı!`,
+            text: message || `'${newCode}' fonu sisteme başarıyla tanımlandı ve takibe alındı!`,
           });
           loadAdminData();
         }}
       />
 
-      {/* KAP CANLI TARAMA VE OCR TERMİNAL LOG MODALI */}
       <KapScanTerminalModal
         fundCode={terminalFundCode}
         onClose={() => setTerminalFundCode(null)}
-        onSuccess={() => {
+        onSuccess={(info) => {
           setStatusMessage({
             type: 'success',
-            text: `'${terminalFundCode}' KAP raporu başarıyla tarandı ve portföy güncellendi!`,
+            text: info?.alreadyImported
+              ? info.message || `'${terminalFundCode}' için mevcut KAP raporu zaten güncel; değişiklik yapılmadı.`
+              : `'${terminalFundCode}' KAP raporu başarıyla tarandı ve portföy güncellendi!`,
           });
           loadAdminData();
         }}
       />
 
-      {/* FON RAPOR VE DOSYA GEÇMİŞİ ARŞİVİ MODALI */}
       {historyModalFund && (
         <FundReportHistoryModal
           fundCode={historyModalFund.code}
@@ -750,17 +909,31 @@ export default function AdminPage() {
         />
       )}
 
-      {/* MANUEL PDF YÜKLEME VE DRY-RUN ÖNİZLEME MODALI */}
-      {pdfPreviewModal && (
-        <PdfPreviewModal
-          isOpen={!!pdfPreviewModal}
-          fundCode={pdfPreviewModal.fundCode}
-          file={pdfPreviewModal.file}
-          onClose={() => setPdfPreviewModal(null)}
-          onConfirmUpload={handleConfirmUpload}
-          isUploading={isUploadingPdf}
-        />
-      )}
+      <PdfPreviewModal
+        isOpen={!!pdfPreviewModal}
+        fundCode={pdfPreviewModal?.fundCode ?? null}
+        file={pdfPreviewModal?.file ?? null}
+        onClose={() => {
+          setPdfPreviewModal(null);
+          setPdfUploadError(null);
+        }}
+        onConfirmUpload={handleConfirmUpload}
+        isUploading={isUploadingPdf}
+        uploadError={pdfUploadError}
+      />
+
+      <DeleteFundModal
+        isOpen={!!deleteModalState}
+        fund={deleteModalState?.fund ?? null}
+        initialMode={deleteModalState?.initialMode ?? 'soft'}
+        onClose={() => {
+          setDeleteModalState(null);
+          setDeleteFundError(null);
+        }}
+        onConfirm={handleConfirmDeleteFund}
+        isDeleting={isDeletingFund}
+        error={deleteFundError}
+      />
     </div>
   );
 }

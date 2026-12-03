@@ -10,21 +10,18 @@ import java.time.LocalDate;
 import java.util.Optional;
 
 /**
- * Borsa İstanbul resmi tatil takvimini yönetir.
- * Fiyat çekme ve getiri hesaplama motorlarının kapalı günlerde gereksiz çalışmasını önler.
+ * Borsa İstanbul resmi tatil ve yarım gün takviminin veritabanı erişim katmanı.
  */
 @Repository
 public interface MarketHolidayRepository extends JpaRepository<MarketHoliday, Long> {
 
-    /**
-     * Verilen tarihin resmi borsa tatili olup olmadığını kontrol eder.
-     */
     @Query("SELECT CASE WHEN COUNT(h) > 0 THEN true ELSE false END FROM MarketHoliday h WHERE h.holidayDate = :holidayDate")
     boolean existsByHolidayDate(@Param("holidayDate") LocalDate holidayDate);
 
-    /**
-     * Belirli bir tarihteki tatil detayını getirir (Örn: Yarım gün mü, tam gün mü?).
-     */
     @Query("SELECT h FROM MarketHoliday h WHERE h.holidayDate = :holidayDate")
     Optional<MarketHoliday> findByHolidayDate(@Param("holidayDate") LocalDate holidayDate);
+
+    @Query("SELECT CASE WHEN COUNT(h) > 0 THEN true ELSE false END FROM MarketHoliday h " +
+           "WHERE h.holidayDate = :holidayDate AND h.isHalfDay = false")
+    boolean existsByHolidayDateAndIsHalfDayFalse(@Param("holidayDate") LocalDate holidayDate);
 }

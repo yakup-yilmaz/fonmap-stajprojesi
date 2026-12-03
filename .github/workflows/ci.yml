@@ -1,12 +1,5 @@
 name: Fonmap CI Pipeline
 
-# =============================================================================
-# FONMAP — Sürekli Entegrasyon (CI) İş Akışı
-# =============================================================================
-# Bu iş akışı GitHub'a her kod gönderildiğinde (push) veya Pull Request açıldığında
-# otomatik çalışır. Kodun derlendiğini ve tüm testlerin geçtiğini doğrular.
-# =============================================================================
-
 on:
   push:
     branches: [ "main", "master", "develop" ]
@@ -14,46 +7,63 @@ on:
     branches: [ "main", "master" ]
 
 jobs:
-  build-and-test:
-    name: Java 21 Derleme ve Test Koşusu
+  backend-ci:
+    name: Backend (Java 21 / Maven)
     runs-on: ubuntu-latest
 
-    # Testlerimizin (PriceCacheServiceTest vb.) canlı Redis'e bağlanabilmesi için
-    # GitHub sanal makinesinde arka planda bir Redis konteyneri çalıştırıyoruz
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
-      # 1. Adım: Repodaki kodları çek
-      - name: Kodu Çalışma Alanına Çek (Checkout)
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Adım: Java 21 ortamını hazırla ve Maven kütüphanelerini önbelleğe al
-      - name: Java 21 (Temurin) Kurulumu
+      - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
           cache: maven
+          cache-dependency-path: fonmap-backend/**/pom.xml
 
-      # 3. Adım: Tüm modülleri derle ve birim/entegrasyon testlerini çalıştır
-      - name: Maven ile Derle ve Testleri Çalıştır
+      - name: Run offline unit tests
         working-directory: ./fonmap-backend
-        run: mvn clean test --batch-mode
+        run: mvn clean test -Dgroups="!integration" --batch-mode
 
-      # 4. Adım: Test raporlarını arşivle (Test başarısız olursa web arayüzünden logları indirmek için)
-      - name: Test Raporlarını Kaydet (Surefire Reports)
+      - name: Upload Surefire reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-raporlari
+          name: backend-test-reports
           path: fonmap-backend/**/target/surefire-reports/
           retention-days: 7
+
+  frontend-ci:
+    name: Frontend (Node 20 / Next.js)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: fonmap-frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ./fonmap-frontend
+        run: npm ci
+
+      - name: TypeScript type check
+        working-directory: ./fonmap-frontend
+        run: npx tsc --noEmit
+
+      - name: ESLint check
+        working-directory: ./fonmap-frontend
+        run: npm run lint
+
+      - name: Production build
+        working-directory: ./fonmap-frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8080/api/v1
+        run: npm run build

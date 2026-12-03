@@ -1,0 +1,6 @@
+**/target/
+.idea/
+*.iml
+.git/
+tmp_*.txt
+*.log

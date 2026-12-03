@@ -9,77 +9,74 @@ import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.exception.PriceProviderException;
 import com.fonmap.infrastructure.repository.InstrumentRepository;
 import com.fonmap.infrastructure.repository.PriceQuoteRepository;
-import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
-import io.github.resilience4j.retry.annotation.Retry;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 
 /**
- * ============================================================================
- * FONMAP — Fiyat Orkestratörü Servisi (Price Orchestrator Service)
- * ============================================================================
- * 
- * Bu servis, Fonmap platformunun "Fiyat Kaptan Köşkü"dür.
- * Dış sağlayıcılar, önbellek ve veritabanı arasındaki tüm veri akışını yönetir.
- * 
- * KRİTİK GÖREVLERİ:
- * ----------------------------------------------------------------------------
- * 1. Çok Katmanlı Fiyat Temini (Cascade Flow):
- *    - 1. Katman: Önce Redis önbelleğine sorar (0.2 ms - Sıfır ağ trafiği).
- *    - 2. Katman: Önbellekte yoksa 1. Sağlayıcı olan Yahoo Finance'ten çeker.
- *    - 3. Katman (Failover): Yahoo hata verirse Circuit Breaker otomatik olarak
- *      yedek sağlayıcı Bigpara'yı devreye sokar.
- *    - 4. Katman (Son Kale): İnternet tamamen kesilirse veritabanındaki (PostgreSQL)
- *      en son bilinen dünkü kapanış fiyatını kurtarır. Sistem ASLA durmaz.
- * 
- * 2. Resilience4j Koruma Kalkanı:
- *    - @Retry(name = "priceProvider"): Anlık internet dalgalanmasında 500ms arayla 3 kez dener.
- *    - @CircuitBreaker(name = "priceProvider"): Yahoo çökerse (%50 hata oranı) devreyi açar
- *      ve sonraki istekleri boş yere bekletmeden anında Bigpara'ya aktarır.
- * 
- * 3. Çift Yönlü Kayıt (Dual-Write):
- *    Temin edilen taze fiyatı:
- *    - Hızlı erişim için Redis'e (60 saniye TTL) yazar.
- *    - Gece mutabakatı ve geçmiş grafikler için PostgreSQL 'price_quotes' tablosuna kaydeder.
+ * Canlı piyasa fiyatlarını Redis önbellek, Yahoo Finance, Bigpara, TCMB ve veritabanı yedekleme
+ * katmanları üzerinden orkestre ederek temin eden ve zaman serisi olarak kalıcılaştıran fiyat servisi.
  */
 @Slf4j
 @Service
 public class PriceService {
 
-    private final PriceProvider yahooFinancePriceProvider;
-    private final PriceProvider bigparaPriceProvider;
-    private final PriceProvider tcmbPriceProvider;
+    private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
+    public static final String SOURCE_DB_FALLBACK = "DB_FALLBACK";
+
+    private final ResilientPriceGateway priceGateway;
     private final PriceCacheService priceCacheService;
     private final InstrumentRepository instrumentRepository;
     private final PriceQuoteRepository priceQuoteRepository;
+    private final InstrumentClassificationService classificationService;
+    private final Clock clock;
 
+    @Autowired
     public PriceService(
-            @Qualifier("yahooFinancePriceProvider") PriceProvider yahooFinancePriceProvider,
-            @Qualifier("bigparaPriceProvider") PriceProvider bigparaPriceProvider,
-            @Qualifier("tcmbPriceProvider") PriceProvider tcmbPriceProvider,
+            ResilientPriceGateway priceGateway,
             PriceCacheService priceCacheService,
             InstrumentRepository instrumentRepository,
-            PriceQuoteRepository priceQuoteRepository) {
-        this.yahooFinancePriceProvider = yahooFinancePriceProvider;
-        this.bigparaPriceProvider = bigparaPriceProvider;
-        this.tcmbPriceProvider = tcmbPriceProvider;
+            PriceQuoteRepository priceQuoteRepository,
+            InstrumentClassificationService classificationService,
+            @Autowired(required = false) Clock clock) {
+        this.priceGateway = priceGateway;
         this.priceCacheService = priceCacheService;
         this.instrumentRepository = instrumentRepository;
         this.priceQuoteRepository = priceQuoteRepository;
+        this.classificationService = classificationService != null
+                ? classificationService
+                : new InstrumentClassificationService();
+        this.clock = clock != null ? clock : Clock.system(ISTANBUL_ZONE);
+    }
+
+    public PriceService(
+            PriceProvider yahooFinancePriceProvider,
+            PriceProvider bigparaPriceProvider,
+            PriceProvider tcmbPriceProvider,
+            PriceCacheService priceCacheService,
+            InstrumentRepository instrumentRepository,
+            PriceQuoteRepository priceQuoteRepository) {
+        this(
+                new ResilientPriceGateway(yahooFinancePriceProvider, bigparaPriceProvider, tcmbPriceProvider),
+                priceCacheService,
+                instrumentRepository,
+                priceQuoteRepository,
+                new InstrumentClassificationService(),
+                Clock.system(ISTANBUL_ZONE)
+        );
     }
 
     /**
-     * Tek bir varlığın anlık piyasa fiyatını getirir.
-     * Cache-Aside ve Failover mekanizmalarını uçtan uca işletir.
-     * 
-     * @param symbol Varlık sembolü (Örn: "THYAO", "USDTRY", "REPO")
-     * @return Standart piyasa fiyat DTO'su
+     * Tekil sembol için Redis -> birincil sağlayıcı (Yahoo/TCMB) -> yedek sağlayıcı (Bigpara/TCMB) -> DB sırasıyla fiyat temin eder.
      */
     public MarketPriceDto getPrice(String symbol) {
         if (symbol == null || symbol.isBlank()) {
@@ -88,52 +85,39 @@ public class PriceService {
 
         String cleanSymbol = priceCacheService.normalizeSymbol(symbol);
 
-        // 1. AŞAMA: Önce Redis önbelleğine bak (Cache HIT)
         Optional<MarketPriceDto> cached = priceCacheService.getPrice(cleanSymbol);
         if (cached.isPresent()) {
             log.trace("[PriceService] '{}' Redis önbelleğinden teslim edildi.", cleanSymbol);
             return cached.get();
         }
 
-        // 2. AŞAMA: Önbellekte yoksa canlı kaynaktan dayanıklılık (Resilience) zinciriyle çek
         log.debug("[PriceService] '{}' önbellekte yok, canlı sağlayıcıdan çekiliyor...", cleanSymbol);
         MarketPriceDto livePrice;
-        try {
-            livePrice = fetchLivePriceWithResilience(cleanSymbol);
-        } catch (Exception e) {
-            // Eğer Resilience4j AOP proxy bypass edilmişse (örneğin self-invocation veya unit test),
-            // varlık türüne uygun failover zincirini manuel tetikle
-            if (isFxOrRepo(cleanSymbol)) {
-                livePrice = fetchFxOrRepoWithFallback(cleanSymbol);
-            } else {
-                livePrice = fallbackToBigpara(cleanSymbol, e);
-            }
+        if (classificationService.isMoneyMarketOrRepo(cleanSymbol)) {
+            livePrice = fetchDepositWithFallback(cleanSymbol);
+        } else if (classificationService.isFx(cleanSymbol)) {
+            livePrice = fetchFxWithFallback(cleanSymbol);
+        } else {
+            livePrice = fetchEquityWithFallback(cleanSymbol);
         }
 
-        // 3. AŞAMA: Çekilen canlı fiyatı hem Redis'e koy hem PostgreSQL'e kalıcı yaz
-        priceCacheService.putPrice(livePrice);
-        persistPriceQuote(livePrice);
+        if (livePrice != null && !SOURCE_DB_FALLBACK.equals(livePrice.getSource())) {
+            cacheAndPersist(cleanSymbol, livePrice);
+        }
 
         return livePrice;
     }
 
     /**
-     * Birden fazla varlığın fiyatını topluca getirir.
-     * Önce Redis'te mevcut olanları tek ağ isteğinde (multiGet) alır,
-     * sadece eksik kalanları canlı sağlayıcılardan çeker.
-     * 
-     * @param symbols Varlık sembolleri listesi (Örn: ["THYAO", "ASELS", "USD", "REPO"])
-     * @return Sembol -> MarketPriceDto haritası
+     * Sembol listesini önce Redis MGET ile topluca sorgular; eksik kalanları varlık sınıfına göre gruplayıp dış sağlayıcılardan tamamlar.
      */
     public Map<String, MarketPriceDto> getPrices(List<String> symbols) {
         if (symbols == null || symbols.isEmpty()) {
             return Collections.emptyMap();
         }
 
-        // 1. Önce Redis'te var olanları tek hamlede (multiGet) al
         Map<String, MarketPriceDto> resultMap = new HashMap<>(priceCacheService.getPrices(symbols));
 
-        // 2. Önbellekte eksik kalan (süresi dolmuş veya hiç çekilmemiş) sembolleri bul
         List<String> missingSymbols = symbols.stream()
                 .filter(Objects::nonNull)
                 .map(priceCacheService::normalizeSymbol)
@@ -141,120 +125,265 @@ public class PriceService {
                 .distinct()
                 .toList();
 
-        long uniqueCount = symbols.stream().filter(Objects::nonNull).map(priceCacheService::normalizeSymbol).distinct().count();
-        log.info("[PriceService] Çoklu fiyat sorgusu: Toplam {} sembol (Tekil: {}). {} sembol Redis önbelleğinden karşılandı (CACHE HIT). Dış sağlayıcıdan çekilecek eksik: {}",
+        long uniqueCount = symbols.stream()
+                .filter(Objects::nonNull)
+                .map(priceCacheService::normalizeSymbol)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .count();
+
+        log.info("[PriceService] Çoklu fiyat sorgusu: Toplam {} sembol (Tekil: {}). {} Redis HIT, {} eksik.",
                 symbols.size(), uniqueCount, resultMap.size(), missingSymbols.size());
 
-        if (!missingSymbols.isEmpty()) {
-            log.info("[PriceService] {} adet eksik sembol dış sağlayıcılardan temin ediliyor: {}", 
-                    missingSymbols.size(), missingSymbols);
+        if (missingSymbols.isEmpty()) {
+            return resultMap;
+        }
 
-            for (String missingSymbol : missingSymbols) {
-                try {
-                    MarketPriceDto livePrice = getPrice(missingSymbol);
-                    resultMap.put(missingSymbol, livePrice);
-                } catch (Exception e) {
-                    log.error("[PriceService] '{}' fiyatı hiçbir kaynaktan temin edilemedi: {}", 
-                            missingSymbol, e.getMessage());
-                }
+        List<String> depositSymbols = new ArrayList<>();
+        List<String> fxSymbols = new ArrayList<>();
+        List<String> equitySymbols = new ArrayList<>();
+
+        for (String sym : missingSymbols) {
+            if (classificationService.isMoneyMarketOrRepo(sym)) {
+                depositSymbols.add(sym);
+            } else if (classificationService.isFx(sym)) {
+                fxSymbols.add(sym);
+            } else {
+                equitySymbols.add(sym);
             }
+        }
+
+        if (!depositSymbols.isEmpty()) {
+            fetchDepositBatch(depositSymbols, resultMap);
+        }
+        if (!fxSymbols.isEmpty()) {
+            fetchFxBatch(fxSymbols, resultMap);
+        }
+        if (!equitySymbols.isEmpty()) {
+            fetchEquityBatch(equitySymbols, resultMap);
         }
 
         return resultMap;
     }
 
-    /**
-     * Resilience4j ile korunan canlı fiyat çekim metodu.
-     * 
-     * @Retry: Dış sağlayıcıda anlık hata olursa 500ms aralıkla 3 defa dener.
-     * @CircuitBreaker: Hata oranı %50'yi aşarsa devreyi açar ve fallbackToBigpara'ya yönlendirir.
-     */
-    @Retry(name = "priceProvider")
-    @CircuitBreaker(name = "priceProvider", fallbackMethod = "fallbackToBigpara")
-    public MarketPriceDto fetchLivePriceWithResilience(String symbol) {
-        // Döviz veya Repo faizi ise doğrudan TCMB yedekli sağlayıcı zincirine yönlendir
-        if (isFxOrRepo(symbol)) {
-            return fetchFxOrRepoWithFallback(symbol);
-        }
-
-        // Hisse senedi veya borsa endeksi ise 1. Birincil sağlayıcı Yahoo Finance'e sor
-        return yahooFinancePriceProvider.getPrice(symbol);
-    }
-
-    /**
-     * DÖVİZ VE REPO FALLBACK ZİNCİRİ:
-     * TCMB servisi yanıt vermediğinde veya çöktüğünde devreye girer.
-     * 1. Döviz ise (USD, EUR, GBP) -> 2. Sağlayıcı Yahoo Finance (USDTRY=X) üzerinden kurtarılır.
-     * 2. Yahoo da çökerse -> PostgreSQL 'price_quotes' tablosundaki son kur kurtarılır.
-     * 3. Repo/Faiz ise -> PostgreSQL son oran veya %37 acil durum repo nema oranı uygulanır.
-     */
-    public MarketPriceDto fetchFxOrRepoWithFallback(String symbol) {
+    private MarketPriceDto fetchDepositWithFallback(String symbol) {
         try {
-            return tcmbPriceProvider.getPrice(symbol);
+            return priceGateway.fetchFromTcmb(symbol);
         } catch (Exception tcmbEx) {
-            log.warn("[FAILOVER] TCMB servisi yanıt vermedi ({}), yedek döviz/repo sağlayıcısı devreye giriyor! Sembol: '{}'",
+            log.warn("[FAILOVER] TCMB repo/faiz alınamadı ({}), DB yedeğine düşülüyor: '{}'",
                     tcmbEx.getMessage(), symbol);
-
-            // Döviz (USD, EUR, GBP) için 2. Sağlayıcı: Yahoo Finance
-            if (isFx(symbol)) {
-                try {
-                    log.info("[FAILOVER] TCMB yerine Yahoo Finance üzerinden döviz kuru alınıyor: '{}'", symbol);
-                    MarketPriceDto yahooFx = yahooFinancePriceProvider.getPrice(symbol);
-                    return MarketPriceDto.builder()
-                            .symbol(symbol)
-                            .currentPrice(yahooFx.getCurrentPrice())
-                            .previousClose(yahooFx.getPreviousClose())
-                            .dailyChangeRatio(yahooFx.getDailyChangeRatio())
-                            .quoteTime(yahooFx.getQuoteTime() != null ? yahooFx.getQuoteTime() : LocalDateTime.now())
-                            .source("YAHOO_FX_FALLBACK")
-                            .build();
-                } catch (Exception yahooEx) {
-                    log.error("[CRITICAL] Hem TCMB hem Yahoo Finance çöktü! Veritabanına bakılıyor: '{}'", symbol);
-                    return fallbackToDatabase(symbol, yahooEx);
-                }
-            }
-
-            // Repo / Faiz için Fallback: veri yoksa değer UYDURULMAZ; PriceProviderException yayılır
-            // ve çağıran taraf varlığı fiyatsız sayıp coverage'dan düşürür.
-            if (isDeposit(symbol)) {
-                return fallbackToDatabase(symbol, tcmbEx);
-            }
-
             return fallbackToDatabase(symbol, tcmbEx);
         }
     }
 
-    /**
-     * FALLBACK 1: Yahoo Finance arızalandığında veya Circuit Breaker devreyi açtığında çalışır.
-     * İstekleri otomatik olarak yerli yedek sağlayıcı Bigpara'ya paslar.
-     */
-    public MarketPriceDto fallbackToBigpara(String symbol, Throwable throwable) {
-        log.warn("[FAILOVER] Yahoo Finance başarısız ({}), yedek Bigpara devreye giriyor! Sembol: '{}'", 
-                throwable.getMessage(), symbol);
-
+    private MarketPriceDto fetchFxWithFallback(String symbol) {
         try {
-            // Bigpara üzerinden dene
-            return bigparaPriceProvider.getPrice(symbol);
-        } catch (Exception bigparaEx) {
-            log.error("[CRITICAL] Hem Yahoo hem Bigpara çöktü! Son kale veritabanına bakılıyor: '{}'", symbol);
-            return fallbackToDatabase(symbol, bigparaEx);
+            return priceGateway.fetchFromYahoo(symbol);
+        } catch (Exception yahooEx) {
+            log.warn("[FAILOVER] Yahoo FX başarısız ({}), TCMB yedeği devreye giriyor: '{}'",
+                    yahooEx.getMessage(), symbol);
+            try {
+                MarketPriceDto tcmbFx = priceGateway.fetchFromTcmb(symbol);
+                return MarketPriceDto.builder()
+                        .symbol(symbol)
+                        .currentPrice(tcmbFx.getCurrentPrice())
+                        .previousClose(tcmbFx.getPreviousClose())
+                        .dailyChangeRatio(tcmbFx.getDailyChangeRatio())
+                        .quoteTime(tcmbFx.getQuoteTime() != null ? tcmbFx.getQuoteTime() : LocalDateTime.now(clock))
+                        .source("TCMB_FX_FALLBACK")
+                        .build();
+            } catch (Exception tcmbEx) {
+                log.error("[CRITICAL] Hem Yahoo hem TCMB FX başarısız, DB yedeğine bakılıyor: '{}'", symbol);
+                return fallbackToDatabase(symbol, tcmbEx);
+            }
         }
     }
 
-    /**
-     * FALLBACK 2 (Son Kale): Tüm dış internet servisleri çöktüğünde çalışır.
-     * PostgreSQL 'price_quotes' tablosundaki en son geçerli kapanış fiyatını kurtarır.
-     */
+    private MarketPriceDto fetchEquityWithFallback(String symbol) {
+        try {
+            return priceGateway.fetchFromYahoo(symbol);
+        } catch (Exception yahooEx) {
+            log.warn("[FAILOVER] Yahoo Finance başarısız ({}), yedek Bigpara devreye giriyor: '{}'",
+                    yahooEx.getMessage(), symbol);
+            try {
+                return priceGateway.fetchFromBigpara(symbol);
+            } catch (Exception bigparaEx) {
+                log.error("[CRITICAL] Hem Yahoo hem Bigpara başarısız, DB yedeğine bakılıyor: '{}'", symbol);
+                return fallbackToDatabase(symbol, bigparaEx);
+            }
+        }
+    }
+
+    private void fetchDepositBatch(List<String> symbols, Map<String, MarketPriceDto> resultMap) {
+        Map<String, MarketPriceDto> fetched = new HashMap<>();
+        try {
+            List<MarketPriceDto> batch = priceGateway.fetchBatchFromTcmb(symbols);
+            if (batch != null) {
+                for (MarketPriceDto dto : batch) {
+                    if (dto != null && dto.getSymbol() != null) {
+                        fetched.put(priceCacheService.normalizeSymbol(dto.getSymbol()), dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[PriceService] TCMB toplu repo çekimi başarısız: {}", e.getMessage());
+        }
+
+        for (String sym : symbols) {
+            MarketPriceDto dto = fetched.get(sym);
+            if (dto != null) {
+                cacheAndPersist(sym, dto);
+                resultMap.put(sym, dto);
+            } else {
+                tryDbFallbackIntoMap(sym, resultMap);
+            }
+        }
+    }
+
+    private void fetchFxBatch(List<String> symbols, Map<String, MarketPriceDto> resultMap) {
+        Map<String, MarketPriceDto> fetched = new HashMap<>();
+        try {
+            List<MarketPriceDto> yahooBatch = priceGateway.fetchBatchFromYahoo(symbols);
+            if (yahooBatch != null) {
+                for (MarketPriceDto dto : yahooBatch) {
+                    if (dto != null && dto.getSymbol() != null) {
+                        fetched.put(priceCacheService.normalizeSymbol(dto.getSymbol()), dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[PriceService] Yahoo toplu FX çekimi başarısız: {}", e.getMessage());
+        }
+
+        List<String> remaining = new ArrayList<>();
+        for (String sym : symbols) {
+            MarketPriceDto dto = fetched.get(sym);
+            if (dto != null) {
+                cacheAndPersist(sym, dto);
+                resultMap.put(sym, dto);
+            } else {
+                remaining.add(sym);
+            }
+        }
+
+        if (remaining.isEmpty()) {
+            return;
+        }
+
+        Map<String, MarketPriceDto> tcmbByBase = new HashMap<>();
+        try {
+            List<MarketPriceDto> tcmbBatch = priceGateway.fetchBatchFromTcmb(remaining);
+            if (tcmbBatch != null) {
+                for (MarketPriceDto dto : tcmbBatch) {
+                    if (dto != null && dto.getSymbol() != null) {
+                        tcmbByBase.put(extractCurrencyBase(dto.getSymbol()), dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[PriceService] TCMB toplu FX yedeği başarısız: {}", e.getMessage());
+        }
+
+        for (String sym : remaining) {
+            MarketPriceDto raw = tcmbByBase.get(extractCurrencyBase(sym));
+            if (raw != null) {
+                MarketPriceDto normalized = MarketPriceDto.builder()
+                        .symbol(sym)
+                        .currentPrice(raw.getCurrentPrice())
+                        .previousClose(raw.getPreviousClose())
+                        .dailyChangeRatio(raw.getDailyChangeRatio())
+                        .quoteTime(raw.getQuoteTime() != null ? raw.getQuoteTime() : LocalDateTime.now(clock))
+                        .source("TCMB_FX_FALLBACK")
+                        .build();
+                cacheAndPersist(sym, normalized);
+                resultMap.put(sym, normalized);
+            } else {
+                tryDbFallbackIntoMap(sym, resultMap);
+            }
+        }
+    }
+
+    private void fetchEquityBatch(List<String> symbols, Map<String, MarketPriceDto> resultMap) {
+        Map<String, MarketPriceDto> yahooFetched = new HashMap<>();
+        try {
+            List<MarketPriceDto> batch = priceGateway.fetchBatchFromYahoo(symbols);
+            if (batch != null) {
+                for (MarketPriceDto dto : batch) {
+                    if (dto != null && dto.getSymbol() != null) {
+                        yahooFetched.put(priceCacheService.normalizeSymbol(dto.getSymbol()), dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[PriceService] Yahoo toplu hisse çekimi başarısız: {}", e.getMessage());
+        }
+
+        List<String> remaining = new ArrayList<>();
+        for (String sym : symbols) {
+            MarketPriceDto dto = yahooFetched.get(sym);
+            if (dto != null) {
+                cacheAndPersist(sym, dto);
+                resultMap.put(sym, dto);
+            } else {
+                remaining.add(sym);
+            }
+        }
+
+        if (remaining.isEmpty()) {
+            return;
+        }
+
+        Map<String, MarketPriceDto> bigparaFetched = new HashMap<>();
+        try {
+            List<MarketPriceDto> batch = priceGateway.fetchBatchFromBigpara(remaining);
+            if (batch != null) {
+                for (MarketPriceDto dto : batch) {
+                    if (dto != null && dto.getSymbol() != null) {
+                        bigparaFetched.put(priceCacheService.normalizeSymbol(dto.getSymbol()), dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[PriceService] Bigpara toplu yedek çekimi başarısız: {}", e.getMessage());
+        }
+
+        for (String sym : remaining) {
+            MarketPriceDto dto = bigparaFetched.get(sym);
+            if (dto != null) {
+                cacheAndPersist(sym, dto);
+                resultMap.put(sym, dto);
+            } else {
+                tryDbFallbackIntoMap(sym, resultMap);
+            }
+        }
+    }
+
+    private void tryDbFallbackIntoMap(String sym, Map<String, MarketPriceDto> resultMap) {
+        try {
+            MarketPriceDto dbDto = fallbackToDatabase(sym, null);
+            resultMap.put(sym, dbDto);
+        } catch (Exception e) {
+            log.error("[PriceService] '{}' fiyatı hiçbir kaynaktan temin edilemedi: {}", sym, e.getMessage());
+        }
+    }
+
+    private void cacheAndPersist(String requestedSymbol, MarketPriceDto livePrice) {
+        Duration ttl = classificationService.isMoneyMarketOrRepo(requestedSymbol)
+                ? PriceCacheService.REPO_RATE_TTL
+                : PriceCacheService.DEFAULT_PRICE_TTL;
+        priceCacheService.putPrice(requestedSymbol, livePrice, ttl);
+        persistPriceQuote(requestedSymbol, livePrice);
+    }
+
     public MarketPriceDto fallbackToDatabase(String symbol, Throwable throwable) {
         String cleanSymbol = priceCacheService.normalizeSymbol(symbol);
 
-        // Veritabanındaki en son fiyat kaydını ara
         List<PriceQuote> latestQuotes = priceQuoteRepository.findLatestByTickerWithInstrument(
                 cleanSymbol, PageRequest.of(0, 1));
 
         if (!latestQuotes.isEmpty()) {
             PriceQuote quote = latestQuotes.get(0);
-            log.warn("[DB FALLBACK] '{}' için veritabanındaki son kayıt kurtarıldı -> Fiyat: {}, Tarih: {}", 
+            log.warn("[DB FALLBACK] '{}' için veritabanındaki son kayıt kurtarıldı -> Fiyat: {}, Tarih: {}",
                     cleanSymbol, quote.getCurrentPrice(), quote.getQuoteTime());
 
             return MarketPriceDto.builder()
@@ -262,38 +391,42 @@ public class PriceService {
                     .currentPrice(quote.getCurrentPrice())
                     .previousClose(quote.getPreviousClose())
                     .dailyChangeRatio(quote.getDailyChangeRatio())
-                    .source("DB_FALLBACK")
+                    .source(SOURCE_DB_FALLBACK)
                     .quoteTime(quote.getQuoteTime())
                     .build();
         }
 
-        // Veritabanında da hiç kayıt yoksa mecbur hata fırlatılır
-        throw new PriceProviderException("PRICE_SERVICE", cleanSymbol, 
-                "Tüm dış sağlayıcılar (Yahoo, Bigpara) ve veritabanı tükendi, fiyat bulunamadı.");
+        throw new PriceProviderException("PRICE_SERVICE", cleanSymbol,
+                "Tüm dış sağlayıcılar ve veritabanı tükendi, fiyat bulunamadı.");
     }
 
-    /**
-     * Çekilen fiyatı PostgreSQL 'price_quotes' tablosuna kaydeder.
-     * Akşam TEFAS mutabakatı ve gün içi grafik çizimleri bu tablodan beslenir.
-     */
-    private void persistPriceQuote(MarketPriceDto dto) {
-        if (org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+    private void persistPriceQuote(String requestedSymbol, MarketPriceDto dto) {
+        if (TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
             return;
         }
         try {
-            String ticker = priceCacheService.normalizeSymbol(dto.getSymbol());
+            String ticker = priceCacheService.normalizeSymbol(
+                    requestedSymbol != null && !requestedSymbol.isBlank() ? requestedSymbol : dto.getSymbol());
+            if (ticker.length() > 20) {
+                ticker = ticker.substring(0, 20);
+            }
             Optional<Instrument> instrumentOpt = instrumentRepository.findByTicker(ticker);
 
             Instrument instrument;
             if (instrumentOpt.isPresent()) {
                 instrument = instrumentOpt.get();
             } else {
-                // Eğer enstrüman tabloda henüz yoksa dinamik olarak oluştur
                 AssetClass assetClass = AssetClass.EQUITY;
-                if (isFx(ticker)) {
+                if (classificationService.isFx(ticker)) {
                     assetClass = AssetClass.FX;
-                } else if (isDeposit(ticker)) {
+                } else if (classificationService.isMoneyMarketOrRepo(ticker)) {
                     assetClass = AssetClass.DEPOSIT;
+                } else if (classificationService.isBond(ticker)) {
+                    assetClass = AssetClass.BOND;
+                } else if (classificationService.isViopDerivative(ticker, null, null)) {
+                    assetClass = AssetClass.VIOP;
+                } else if (ticker.equals("GC=F") || ticker.equals("ALTIN") || ticker.equals("GOLD") || ticker.equals("XAUUSD")) {
+                    assetClass = AssetClass.COMMODITY;
                 }
 
                 instrument = Instrument.builder()
@@ -301,7 +434,7 @@ public class PriceService {
                         .title(ticker + " Otomatik Tanımlı Varlık")
                         .assetClass(assetClass)
                         .currency("TRY")
-                        .createdAt(LocalDateTime.now())
+                        .createdAt(LocalDateTime.now(clock))
                         .build();
                 instrument = instrumentRepository.save(instrument);
                 log.info("[PriceService] Yeni enstrüman veritabanına otomatik eklendi: {}", ticker);
@@ -312,7 +445,7 @@ public class PriceService {
                     .currentPrice(dto.getCurrentPrice())
                     .previousClose(dto.getPreviousClose())
                     .dailyChangeRatio(dto.getDailyChangeRatio())
-                    .quoteTime(dto.getQuoteTime() != null ? dto.getQuoteTime() : LocalDateTime.now())
+                    .quoteTime(dto.getQuoteTime() != null ? dto.getQuoteTime() : LocalDateTime.now(clock))
                     .source(dto.getSource())
                     .build();
 
@@ -320,74 +453,45 @@ public class PriceService {
             log.trace("[PriceService] Fiyat veritabanına kaydedildi -> {}: {}", ticker, dto.getCurrentPrice());
 
         } catch (Exception e) {
-            // Veritabanı yazma hatası getiri hesaplamasını durdurmasın diye log basılır
             log.warn("[PriceService] Fiyat veritabanına yazılamadı: {}", e.getMessage());
         }
     }
 
-    /**
-     * Borsa İstanbul'un bugün seans açıp açmadığını dinamik olarak test eder (Canary Liveness Check).
-     *
-     * 📌 ÇALIŞMA MANTIĞI:
-     * Hükümet bayram tatilini sonradan 9 güne uzattığında veya beklenmedik bir idari tatil ilan edildiğinde,
-     * bu durum takvim tablosunda henüz kayıtlı olmayabilir.
-     * Bu metot; BIST 30'un en yüksek hacimli 5 lokomotif hissesini (THYAO, ISCTR, ASELS, BIMAS, KCHOL) kontrol eder.
-     * Normal seans saatinde (10:05 ve sonrası) bu 5 hissenin 5'inde birden hiçbir fiyat hareketi yoksa
-     * (değişim tam olarak %0.000000 ise), borsa tatil/kapalı demektir.
-     *
-     * @return true ise seans açık ve işlemler akıyor; false ise borsa kapalı / beklenmedik tatil.
-     */
     public boolean isMarketTradingToday() {
         try {
             List<String> benchmarks = List.of("THYAO", "ISCTR", "ASELS", "BIMAS", "KCHOL");
+            Map<String, MarketPriceDto> quotes = getPrices(benchmarks);
             int movedStocksCount = 0;
 
             for (String ticker : benchmarks) {
-                try {
-                    MarketPriceDto quote = getPrice(ticker);
-                    if (quote != null && quote.getDailyChangeRatio() != null) {
-                        // Eğer hissenin fiyatı dünkü kapanıştan farklıysa seans kesinlikle açıktır
-                        if (quote.getDailyChangeRatio().compareTo(BigDecimal.ZERO) != 0) {
-                            movedStocksCount++;
-                        }
-                    }
-                } catch (Exception e) {
-                    log.debug("[PriceService] Liveness testi sırasında {} çekilemedi: {}", ticker, e.getMessage());
+                MarketPriceDto quote = quotes.get(ticker);
+                if (quote != null
+                        && !SOURCE_DB_FALLBACK.equals(quote.getSource())
+                        && quote.getDailyChangeRatio() != null
+                        && quote.getDailyChangeRatio().compareTo(BigDecimal.ZERO) != 0) {
+                    movedStocksCount++;
                 }
             }
 
-            // 5 lokomotif hissenin en az 1 tanesi bile oynadıysa borsa canlıdır
             boolean isOpen = movedStocksCount > 0;
-            log.info("[PriceService] 🩺 Dinamik Borsa Canlılık Testi: Açık mı? -> {} (Fiyatı oynayan lokomotif hisse sayısı: {}/{})",
+            log.info("[PriceService] Dinamik Borsa Canlılık Testi: Açık mı? -> {} (Hareket eden: {}/{})",
                     isOpen, movedStocksCount, benchmarks.size());
             return isOpen;
-
         } catch (Exception e) {
-            log.warn("[PriceService] Piyasa canlılık testi yapılırken genel hata, tedbiren açık kabul ediliyor: {}", e.getMessage());
+            log.warn("[PriceService] Piyasa canlılık testi hatası, tedbiren açık kabul ediliyor: {}", e.getMessage());
             return true;
         }
     }
 
-    private boolean isFx(String symbol) {
-        if (symbol == null) return false;
-        String s = symbol.trim().toUpperCase(Locale.ROOT);
-        return s.startsWith("USD") || s.startsWith("EUR") || s.startsWith("GBP");
-    }
-
-    private boolean isDeposit(String symbol) {
-        if (symbol == null) return false;
-        String s = symbol.trim().toUpperCase(Locale.ROOT);
-        return s.equals("REPO") || s.equals("FAIZ") || s.equals("TRY_REPO") || s.contains("MEVDUAT")
-                || s.equals("TMM") || s.equals("BPP") || s.equals("TPP") || s.contains("TAKASBANK") || s.equals("OVERNIGHT")
-                || s.contains("TEMINAT") || s.contains("TEMİNAT") || s.equals("VIOP")
-                || isBondOrBillIsin(s);
-    }
-
-    private static boolean isBondOrBillIsin(String s) {
-        return s.matches("^TR[FTPSKB][A-Z0-9_]+$");
-    }
-
-    private boolean isFxOrRepo(String symbol) {
-        return isFx(symbol) || isDeposit(symbol);
+    private String extractCurrencyBase(String symbol) {
+        String s = priceCacheService.normalizeSymbol(symbol);
+        if (s.contains("/")) {
+            String[] parts = s.split("/");
+            s = parts.length > 0 ? parts[0].trim() : "";
+        }
+        if (s.endsWith("TRY") && s.length() > 3) {
+            s = s.substring(0, s.length() - 3);
+        }
+        return s;
     }
 }

@@ -6,6 +6,7 @@ import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.infrastructure.client.HistoricalPriceProvider;
 import com.fonmap.infrastructure.client.tefas.TefasClient;
 import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
+import com.fonmap.infrastructure.config.PolicyRateProperties;
 import com.fonmap.infrastructure.repository.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -28,10 +29,6 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
-/**
- * ReconciliationServiceTest — TEFAS Mutabakatı ve MAE/RMSE Doğrulama Birim Testleri
- * ====================================================================================
- */
 @ExtendWith(MockitoExtension.class)
 class ReconciliationServiceTest {
 
@@ -65,7 +62,8 @@ class ReconciliationServiceTest {
         ReflectionTestUtils.setField(reconciliationService, "holdingRepository", holdingRepository);
         ReflectionTestUtils.setField(reconciliationService, "historicalPriceProvider", historicalPriceProvider);
         ReflectionTestUtils.setField(reconciliationService, "marketHolidayRepository", marketHolidayRepository);
-        ReflectionTestUtils.setField(reconciliationService, "defaultPolicyRate", new BigDecimal("0.45"));
+        ReflectionTestUtils.setField(reconciliationService, "policyRateProperties",
+                new PolicyRateProperties(new BigDecimal("0.45")));
 
         fund = Fund.builder()
                 .id(UUID.randomUUID())
@@ -102,11 +100,9 @@ class ReconciliationServiceTest {
     @Test
     @DisplayName("Kayıtlı canlı tahmin ile TEFAS resmi fiyatı karşılaştırılıp mutabakat mühürlenmeli")
     void testReconcileFund_WithExistingEstimateRun_Success() {
-        LocalDate targetDate = LocalDate.of(2026, 9, 23); // Çarşamba
+        LocalDate targetDate = LocalDate.of(2026, 9, 23);
 
         when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
-
-        // Gün sonu kayıtlı model tahmini: +%1.50
         EstimateRun estimateRun = EstimateRun.builder()
                 .id(UUID.randomUUID())
                 .fund(fund)
@@ -119,7 +115,6 @@ class ReconciliationServiceTest {
         when(estimateRunRepository.findEstimateHistory(eq(fund.getId()), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(List.of(estimateRun));
 
-        // TEFAS resmi getiri verisi: +%1.60
         TefasFundDto currTefas = TefasFundDto.builder()
                 .fundCode("THF")
                 .unitPrice(new BigDecimal("10.160000"))
@@ -130,7 +125,6 @@ class ReconciliationServiceTest {
         when(tefasClient.fetchFundPrice("THF", targetDate)).thenReturn(Optional.of(currTefas));
         when(reconciliationResultRepository.findByFundIdAndDateWithFund(fund.getId(), targetDate))
                 .thenReturn(Optional.empty());
-
         when(reconciliationResultRepository.save(any(ReconciliationResult.class))).thenAnswer(i -> {
             ReconciliationResult r = i.getArgument(0);
             r.setId(1L);
@@ -140,27 +134,41 @@ class ReconciliationServiceTest {
         ReconciliationDto result = reconciliationService.reconcileFund("THF", targetDate);
 
         assertThat(result).isNotNull();
-        assertThat(result.getFundCode()).isEqualTo("THF");
         assertThat(result.isVerified()).isTrue();
-        // Model: 0.0150, TEFAS: 0.0160 -> absoluteError = 0.0010 (%0.10, yani 10 bps)
         assertThat(result.getAbsoluteError()).isEqualByComparingTo("0.001000");
-
         verify(reconciliationResultRepository).save(any(ReconciliationResult.class));
     }
 
     @Test
-    @DisplayName("Pazartesi günü rekonstrüksiyonda 3 günlük borsa takvim gün farkı (Cuma'dan Pazartesi'ye) kullanılmalı")
+    @DisplayName("TEFAS'tan dönen fiyat tarihi hedef tarihle uyuşmuyorsa yanlış günle mutabakat yapılmamalı")
+    void testReconcileFund_DateMismatch_ReturnsPending() {
+        LocalDate targetDate = LocalDate.of(2026, 9, 23);
+        when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
+        when(estimateRunRepository.findEstimateHistory(eq(fund.getId()), any(), any())).thenReturn(List.of(
+                EstimateRun.builder().id(UUID.randomUUID()).fund(fund).snapshot(snapshot)
+                        .estimatedReturn(new BigDecimal("0.015000")).calculatedAt(LocalDateTime.of(2026, 9, 23, 18, 5)).build()
+        ));
+        when(tefasClient.fetchFundPrice("THF", targetDate)).thenReturn(Optional.of(
+                TefasFundDto.builder().fundCode("THF").priceDate(LocalDate.of(2026, 9, 22))
+                        .dailyReturn(new BigDecimal("0.010000")).build()
+        ));
+
+        ReconciliationDto result = reconciliationService.reconcileFund("THF", targetDate);
+
+        assertThat(result.isVerified()).isFalse();
+        verify(reconciliationResultRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Pazartesi günü rekonstrüksiyonda 3 günlük takvim farkı kullanılmalı")
     void testReconstructPredictedReturn_Monday_CalculatesThreeDaysCalendarDifference() {
-        // Pazartesi: 2026-09-28. Cuma: 2026-09-25 (Fark: 3 takvim günü)
         LocalDate monday = LocalDate.of(2026, 9, 28);
         LocalDate friday = LocalDate.of(2026, 9, 25);
 
         when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq("THF"), eq(monday), any(PageRequest.class)))
                 .thenReturn(List.of(snapshot));
-        when(holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId()))
-                .thenReturn(List.of(thyaoHolding));
+        when(holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId())).thenReturn(List.of(thyaoHolding));
 
-        // Tarihsel fiyat serisi: Cuma 100 TL, Pazartesi 102 TL (%+2.00 hisse getirisi)
         Map<LocalDate, BigDecimal> thyaoCloses = new HashMap<>();
         thyaoCloses.put(friday, new BigDecimal("100.00"));
         thyaoCloses.put(monday, new BigDecimal("102.00"));
@@ -170,29 +178,57 @@ class ReconciliationServiceTest {
 
         BigDecimal predictedReturn = reconciliationService.reconstructPredictedReturn(fund, monday);
 
-        assertThat(predictedReturn).isNotNull();
-        // Hisse Brüt Getirisi = +0.020000 (%2.00)
-        // 3 Günlük Gider = 0.0250 * 3 / 365 = 0.075 / 365 = 0.000205
-        // Net Tahmini Getiri = 0.020000 - 0.000205 = 0.019795 (%1.98)
         assertThat(predictedReturn).isEqualByComparingTo("0.019795");
     }
 
     @Test
-    @DisplayName("TEFAS henüz açıklamadığında PENDING durumunda DTO dönmeli")
-    void testReconcileFund_TefasPending_ReturnsUnverified() {
+    @DisplayName("Snapshot yoksa PENDING/UNVERIFIED durumunda DTO dönmeli")
+    void testReconcileFund_NoSnapshot_ReturnsUnverified() {
         LocalDate targetDate = LocalDate.of(2026, 9, 23);
 
         when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
-        when(estimateRunRepository.findEstimateHistory(eq(fund.getId()), any(LocalDateTime.class), any(LocalDateTime.class)))
-                .thenReturn(Collections.emptyList());
+        when(estimateRunRepository.findEstimateHistory(eq(fund.getId()), any(), any())).thenReturn(Collections.emptyList());
         when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq("THF"), eq(targetDate), any(PageRequest.class)))
-                .thenReturn(Collections.emptyList());
-        when(fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(eq("THF"), eq(targetDate), any(PageRequest.class)))
                 .thenReturn(Collections.emptyList());
 
         ReconciliationDto result = reconciliationService.reconcileFund("THF", targetDate);
 
         assertThat(result).isNotNull();
         assertThat(result.isVerified()).isFalse();
+    }
+
+    @Test
+    @DisplayName("calculateMetrics: Küçük hatalarda RMSE sıfırlanmamalı ve 0 vs +0.05 yön eşleşmesi sayılmamalı")
+    void testCalculateMetrics_SmallRmsePrecisionAndStrictSignumDirection() {
+        when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
+
+        ReconciliationResult r1 = ReconciliationResult.builder()
+                .fund(fund)
+                .date(LocalDate.of(2026, 9, 22))
+                .predictedReturn(new BigDecimal("0.010500"))
+                .actualReturn(new BigDecimal("0.010000"))
+                .errorDiff(new BigDecimal("0.000500"))
+                .absoluteError(new BigDecimal("0.000500"))
+                .isVerified(true)
+                .build();
+
+        ReconciliationResult r2 = ReconciliationResult.builder()
+                .fund(fund)
+                .date(LocalDate.of(2026, 9, 21))
+                .predictedReturn(BigDecimal.ZERO)
+                .actualReturn(new BigDecimal("0.000500"))
+                .errorDiff(new BigDecimal("-0.000500"))
+                .absoluteError(new BigDecimal("0.000500"))
+                .isVerified(true)
+                .build();
+
+        when(reconciliationResultRepository.findByFundIdOrderByDateDesc(fund.getId())).thenReturn(List.of(r1, r2));
+
+        ReconciliationDto.PerformanceMetrics metrics = reconciliationService.calculateMetrics("THF", 30);
+
+        assertThat(metrics.getTotalDays()).isEqualTo(2);
+        assertThat(metrics.getMae()).isEqualByComparingTo("0.000500");
+        assertThat(metrics.getRmse()).isEqualByComparingTo("0.000500");
+        assertThat(metrics.getDirectionalAccuracy()).isEqualByComparingTo("0.5000");
     }
 }

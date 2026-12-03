@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import { useState, useMemo, useSyncExternalStore } from 'react';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -14,7 +14,7 @@ import {
   ReferenceLine,
 } from 'recharts';
 import { DailyBacktestRow } from '@/types/fonmap';
-import { Calendar, TrendingUp, CheckCircle2, AlertCircle, Clock } from 'lucide-react';
+import { Calendar, Clock } from 'lucide-react';
 
 interface BacktestChartProps {
   data: DailyBacktestRow[];
@@ -28,43 +28,62 @@ interface BacktestChartProps {
 
 type TimeRange = '1W' | '1M' | '2M';
 
+interface ChartDataPoint {
+  date: string;
+  fullDate: string;
+  predicted: number;
+  actual: number | null;
+  previousTefasPrice: number | null;
+  actualTefasPrice: number | null;
+  estimatedTefasPrice: number | null;
+  errorDiffBps: number | null;
+  directionMatched: boolean | null;
+  isMissing: boolean;
+  snapshotTransitionDay: boolean;
+  transitionRemark: string | null;
+  status: string;
+}
+
+const emptySubscribe = () => () => {};
+const getClientSnapshot = () => true;
+const getServerSnapshot = () => false;
+
 export default function BacktestChart({
   data = [],
-  mae = 0.001677,
-  rmse = 0.001837,
-  directionalAccuracy = 100.0,
+  mae = 0,
+  rmse = 0,
+  directionalAccuracy = 0,
   reportDate,
-  reportDownloadedAt,
-  fundCode,
 }: BacktestChartProps) {
-  const [isMounted, setIsMounted] = useState(false);
+  const isMounted = useSyncExternalStore(
+    emptySubscribe,
+    getClientSnapshot,
+    getServerSnapshot
+  );
   const [timeRange, setTimeRange] = useState<TimeRange>('1W');
 
-  useEffect(() => {
-    setIsMounted(true);
-  }, []);
-
-  // Zaman aralığına göre veriyi filtrele (Kayan 30 İş Günü Penceresi)
-  const filteredData = React.useMemo(() => {
+  const sortedData = useMemo(() => {
     if (!data || data.length === 0) return [];
-    const sorted = [...data].sort(
-      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-    );
+    return [...data].sort((a, b) => a.date.localeCompare(b.date));
+  }, [data]);
+
+  const latestSessionDate =
+    sortedData.length > 0 ? sortedData[sortedData.length - 1].date : null;
+
+  // Kayan işlem günü pencereleri: 1W=5, 1M=22, 2M=60
+  const filteredData = useMemo(() => {
+    if (sortedData.length === 0) return [];
 
     if (timeRange === '1W') {
-      // 1 Hafta: Son 5 işlem günü kayan penceresi
-      return sorted.slice(-5);
+      return sortedData.slice(-5);
     }
     if (timeRange === '1M') {
-      // 1 Ay: Son 22 işlem günü kayan penceresi
-      return sorted.slice(-22);
+      return sortedData.slice(-22);
     }
-    // 2 Ay: Son 44-60 işlem günü kayan penceresi
-    return sorted.slice(-44);
-  }, [data, timeRange]);
+    return sortedData.slice(-60);
+  }, [sortedData, timeRange]);
 
-  // Kayan Pencere (Rolling Window) Dinamik Metrikleri (1H, 1A, 2A)
-  const windowMetrics = React.useMemo(() => {
+  const windowMetrics = useMemo(() => {
     if (!filteredData || filteredData.length === 0) {
       return { mae, rmse, directionalAccuracy };
     }
@@ -78,10 +97,11 @@ export default function BacktestChart({
         const err = Math.abs(row.predictedReturn - row.actualReturn);
         sumAbs += err;
         sumSq += err * err;
-        if (
-          (row.predictedReturn >= 0 && row.actualReturn >= 0) ||
-          (row.predictedReturn <= 0 && row.actualReturn <= 0)
-        ) {
+        const isDirectionMatched =
+          row.directionMatched != null
+            ? row.directionMatched
+            : Math.sign(row.predictedReturn) === Math.sign(row.actualReturn);
+        if (isDirectionMatched) {
           matched++;
         }
         validCount++;
@@ -96,30 +116,36 @@ export default function BacktestChart({
     };
   }, [filteredData, mae, rmse, directionalAccuracy]);
 
-  // Recharts için yüzdelik dönüştürülmüş format
-  const chartData = filteredData.map((row) => {
-    const isMissing = row.actualReturn === null;
+  const chartData: ChartDataPoint[] = filteredData.map((row) => {
+    const actualReturn = row.actualReturn;
+    const isMissing = actualReturn == null;
+    const isDirectionMatched = isMissing
+      ? null
+      : row.directionMatched != null
+        ? row.directionMatched
+        : Math.sign(row.predictedReturn) === Math.sign(actualReturn);
     return {
       date: (row.date || '').length > 5 ? row.date.slice(5) : row.date || '',
       fullDate: row.date || '',
       predicted: Number(((row.predictedReturn ?? 0) * 100).toFixed(2)),
-      actual: isMissing ? null : Number(((row.actualReturn ?? 0) * 100).toFixed(2)),
+      actual: isMissing ? null : Number((actualReturn * 100).toFixed(2)),
       previousTefasPrice: row.previousTefasPrice != null ? Number(row.previousTefasPrice) : null,
       actualTefasPrice: row.actualTefasPrice != null ? Number(row.actualTefasPrice) : null,
       estimatedTefasPrice: row.estimatedTefasPrice != null ? Number(row.estimatedTefasPrice) : null,
       errorDiffBps: isMissing || row.errorDiff == null ? null : Number((row.errorDiff * 10000).toFixed(1)),
-      directionMatched: row.directionMatched,
+      directionMatched: isDirectionMatched,
       isMissing,
       snapshotTransitionDay: row.snapshotTransitionDay ?? false,
       transitionRemark: row.transitionRemark ?? null,
       status: isMissing
         ? '⚪ Değer Yok'
-        : (row.directionMatched ? '🟢 Tescillendi (Yön Doğru)' : '🟡 Tescillendi (Ters Yön)'),
+        : isDirectionMatched
+          ? '🟢 Tescillendi (Yön Doğru)'
+          : '🟡 Tescillendi (Ters Yön)',
     };
   });
 
-  // Dinamik periyot etiketi
-  const periodLabel = React.useMemo(() => {
+  const periodLabel = useMemo(() => {
     if (filteredData.length === 0) return '';
     const first = filteredData[0].date;
     const last = filteredData[filteredData.length - 1].date;
@@ -134,9 +160,6 @@ export default function BacktestChart({
     );
   }
 
-    // =========================================================================
-  // 🌟 YENİ FON: HENÜZ HİÇBİR SEANS KAPANISI GERÇEKLEŞMEMİŞSE (0 GÜN)
-  // =========================================================================
   if (!data || data.length === 0) {
     return (
       <div className="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-slate-900/90 via-slate-900/60 to-indigo-950/20 p-6 backdrop-blur-md shadow-2xl space-y-6">
@@ -155,14 +178,14 @@ export default function BacktestChart({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                Bu fon sisteme en güncel portföy dağılım PDF'i ile yeni dahil edilmiştir. İlk borsa seansı tamamlandığında ve 23:00 TEFAS resmi kapanış fiyatı tescillendiğinde 1. günden itibaren grafik ve MAE metrikleri burada çizilmeye başlanacaktır.
+                Bu fon sisteme en güncel portföy dağılım PDF&apos;i ile yeni dahil edilmiştir. İlk borsa seansı tamamlandığında ve 23:00 TEFAS resmi kapanış fiyatı tescillendiğinde 1. günden itibaren grafik ve MAE metrikleri burada çizilmeye başlanacaktır.
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800/80 px-3 py-1.5 text-slate-300 border border-slate-700 font-mono">
               <Calendar className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Rapor Dönemi: {reportDate || '31 Ağustos 2026'}</span>
+              <span>Rapor Dönemi: {reportDate || '—'}</span>
             </span>
           </div>
         </div>
@@ -172,7 +195,6 @@ export default function BacktestChart({
 
   return (
     <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 backdrop-blur-md">
-      {/* ÜST BAŞLIK VE ZAMAN ARALIĞI BUTONLARI */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
         <div>
           <div className="flex items-center gap-2">
@@ -190,7 +212,6 @@ export default function BacktestChart({
           </p>
         </div>
 
-        {/* ZAMAN ARALIĞI BUTONLARI */}
         <div className="flex items-center gap-1 rounded-xl bg-slate-800/80 p-1 border border-slate-700/60 self-start sm:self-auto">
           <button
             onClick={() => setTimeRange('1W')}
@@ -225,7 +246,6 @@ export default function BacktestChart({
         </div>
       </div>
 
-      {/* RECHARTS GRAFİK ALANI */}
       <div className="h-72 w-full">
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart
@@ -256,7 +276,7 @@ export default function BacktestChart({
             <Tooltip
               content={({ active, payload }) => {
                 if (active && payload && payload.length) {
-                  const d = payload[0].payload;
+                  const d = payload[0].payload as ChartDataPoint;
                   return (
                     <div className="rounded-xl border border-slate-700 bg-slate-950/95 p-3.5 shadow-2xl backdrop-blur-md min-w-[220px]">
                       <div className="flex items-center justify-between gap-4 border-b border-slate-800 pb-2 mb-2">
@@ -283,7 +303,7 @@ export default function BacktestChart({
                         </div>
                         <div className="flex items-center justify-between gap-4">
                           <span className="text-slate-400">TEFAS Kapanış:</span>
-                          {d.isMissing ? (
+                          {d.isMissing || d.actual == null ? (
                             <span className="font-medium text-slate-400 italic">
                               ⚪ Değer Yok / Açıklanmadı
                             </span>
@@ -357,7 +377,6 @@ export default function BacktestChart({
         </ResponsiveContainer>
       </div>
 
-      {/* ALT EKONOMETRİK ÖZET ROZETLERİ */}
       <div className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-800/80 pt-4 text-center">
         <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-2.5">
           <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
@@ -385,13 +404,19 @@ export default function BacktestChart({
         </div>
       </div>
 
-      {/* 30 EYLÜL (BUGÜN) DURUMU VE 23:00 RESMİ MUTABAKAT BİLGİLENDİRMESİ */}
       <div className="mt-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-3 flex items-start gap-2.5 text-xs text-slate-300">
         <Clock className="h-4 w-4 text-indigo-400 mt-0.5 shrink-0" />
         <div>
-          <span className="font-semibold text-indigo-400">30 Eylül (Bugün) Seans Kapanışı Hakkında: </span>
+          <span className="font-semibold text-indigo-400">Resmi TEFAS Kapanış Mutabakatı Hakkında: </span>
           <span>
-            30 Eylül seans sonu model tahminimiz üst kartta canlı olarak sunulmaktadır. BIST seansı 18:10&apos;da tamamlanmış olup, resmi TEFAS kapanış birim fiyatı bu gece saat <strong>23:00</strong> civarında Takasbank tarafından ilan edilecektir. Gece mutabakat motoru çalıştığında 30 Eylül kesinleşmiş verisi 15. gün olarak bu tabloya eklenecektir.
+            {latestSessionDate ? (
+              <>
+                Son işlenen seans tarihi <strong className="font-mono text-slate-200">{latestSessionDate}</strong> olup, güncel seans sonu model tahmini üst kartta canlı olarak sunulmaktadır.{' '}
+              </>
+            ) : (
+              <>Güncel seans sonu model tahmini üst kartta canlı olarak sunulmaktadır. </>
+            )}
+            BIST seansı 18:10&apos;da tamamlanır ve resmi TEFAS kapanış birim fiyatı saat <strong>23:00</strong> (TSİ) civarında Takasbank tarafından ilan edilir. Gece mutabakatı tamamlandığında kesinleşen kapanış verisi otomatik olarak grafiğe ve tabloya eklenir.
           </span>
         </div>
       </div>

@@ -21,62 +21,37 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
-/**
- * ============================================================================
- * FONMAP — PriceService Birim Testleri (PriceServiceTest)
- * ============================================================================
- * 
- * Bu test sınıfı, Fonmap platformunun "Fiyat Kaptan Köşkü" olan PriceService'in
- * tüm koruma kalkanlarını, failover (hata kurtarma) zincirini ve önbellekleme
- * stratejisini izole (Mock) nesnelerle adım adım doğrular.
- * 
- * TEST EDİLEN KRİTİK DAVRANIŞLAR:
- * 1. Cache HIT: Redis'te fiyat varsa dış API'lere ve veritabanına SIFIR istek atılır.
- * 2. Cache MISS: Redis'te yoksa Yahoo'dan çekilir; hem Redis'e hem DB'ye yazılır (Dual-Write).
- * 3. Failover (Yedek Güç): Yahoo çökerse sistem anında yedek Bigpara'ya geçer.
- * 4. Akıllı Yönlendirme (Routing): Döviz/Repo sembolleri hisse sağlayıcılarına değil TCMB'ye gider.
- * 5. Son Kale (DB Fallback): İnternet tamamen kesilirse PostgreSQL'deki dünkü son fiyat kurtarılır.
- */
 @ExtendWith(MockitoExtension.class)
 class PriceServiceTest {
 
-    // 1. Birincil BIST Hisse Fiyat Sağlayıcısı (Dış API)
     @Mock
     private PriceProvider yahooFinancePriceProvider;
 
-    // 2. İkincil Yedek BIST Hisse Fiyat Sağlayıcısı (Failover Dış API)
     @Mock
     private PriceProvider bigparaPriceProvider;
 
-    // 3. Döviz ve Politika/Repo Faizi Sağlayıcısı (TCMB)
     @Mock
     private PriceProvider tcmbPriceProvider;
 
-    // 4. Redis Önbellek Servisi
     @Mock
     private PriceCacheService priceCacheService;
 
-    // 5. Enstrüman Kataloğu Veritabanı Deposu
     @Mock
     private InstrumentRepository instrumentRepository;
 
-    // 6. Fiyat Geçmişi Veritabanı Deposu (price_quotes tablosu)
     @Mock
     private PriceQuoteRepository priceQuoteRepository;
 
-    // Test edilecek asıl servis nesnesi
     private PriceService priceService;
 
     @BeforeEach
     void setUp() {
-        // Her testten önce PriceService bağımlılıkları mock nesnelerle enjekte edilerek başlatılır
         priceService = new PriceService(
                 yahooFinancePriceProvider,
                 bigparaPriceProvider,
@@ -86,238 +61,158 @@ class PriceServiceTest {
                 priceQuoteRepository
         );
 
-        // Normalize sembol davranışı: Sembolü kırpıp büyük harfe çevirir ("thyao" -> "THYAO")
         lenient().when(priceCacheService.normalizeSymbol(anyString()))
                 .thenAnswer(invocation -> {
                     String arg = invocation.getArgument(0);
-                    return arg != null ? arg.trim().toUpperCase() : "";
+                    return arg != null ? arg.trim().toUpperCase(java.util.Locale.ROOT) : "";
                 });
     }
 
-    // ========================================================================
-    // TEST 1: Cache HIT (Önbellekten Hızlı Teslimat)
-    // ========================================================================
     @Test
-    @DisplayName("1. Cache HIT: Fiyat Redis'te varsa dış sağlayıcılara ve DB'ye hiç gitmeden anında dönmeli")
+    @DisplayName("1. Cache HIT: Fiyat Redis'te varsa dış sağlayıcılara ve DB'ye gidilmemeli")
     void shouldReturnPriceFromCacheWhenAvailable() {
-        // HAZIRLIK (GIVEN): Redis'te THYAO için taze fiyat kaydı mevcut
-        MarketPriceDto cachedDto = MarketPriceDto.of(
-                "THYAO", 
-                BigDecimal.valueOf(293.50), 
-                BigDecimal.valueOf(285.50), 
-                "CACHE"
-        );
+        MarketPriceDto cachedDto = MarketPriceDto.of("THYAO", BigDecimal.valueOf(293.50), BigDecimal.valueOf(285.50), "CACHE");
         when(priceCacheService.getPrice("THYAO")).thenReturn(Optional.of(cachedDto));
 
-        // İŞLEM (WHEN): Fiyat servisine THYAO fiyatı sorulur
         MarketPriceDto result = priceService.getPrice("THYAO");
 
-        // DOĞRULAMA (THEN):
-        assertNotNull(result, "Dönen fiyat DTO'su null olamaz");
+        assertNotNull(result);
         assertEquals("THYAO", result.getSymbol());
         assertEquals(0, BigDecimal.valueOf(293.50).compareTo(result.getCurrentPrice()));
-
-        // Ağ tasarrufu doğrulaması: Dış API'lere ve veritabanına SIFIR çağrı yapılmış olmalı!
-        verifyNoInteractions(yahooFinancePriceProvider);
-        verifyNoInteractions(bigparaPriceProvider);
-        verifyNoInteractions(priceQuoteRepository);
+        verifyNoInteractions(yahooFinancePriceProvider, bigparaPriceProvider, tcmbPriceProvider, priceQuoteRepository);
     }
 
-    // ========================================================================
-    // TEST 2: Cache MISS (Canlı Çekim ve Çift Yönlü Kayıt)
-    // ========================================================================
     @Test
-    @DisplayName("2. Cache MISS: Önbellekte yoksa Yahoo'dan çekmeli, ardından hem Redis'e hem DB'ye kaydetmeli")
+    @DisplayName("2. Cache MISS: Yahoo'dan çekip istenen sembol anahtarıyla Redis'e ve DB'ye yazmalı")
     void shouldFetchFromYahooAndPersistWhenCacheMiss() {
-        // HAZIRLIK (GIVEN): Redis boş, fakat Yahoo canlı fiyatı veriyor
         when(priceCacheService.getPrice("THYAO")).thenReturn(Optional.empty());
-
-        MarketPriceDto liveDto = MarketPriceDto.of(
-                "THYAO", 
-                BigDecimal.valueOf(293.50), 
-                BigDecimal.valueOf(285.50), 
-                "YAHOO"
-        );
+        MarketPriceDto liveDto = MarketPriceDto.of("THYAO", BigDecimal.valueOf(293.50), BigDecimal.valueOf(285.50), "YAHOO");
         when(yahooFinancePriceProvider.getPrice("THYAO")).thenReturn(liveDto);
+        when(instrumentRepository.findByTicker("THYAO")).thenReturn(Optional.of(Instrument.builder().id(1L).ticker("THYAO").build()));
 
-        // Veritabanında THYAO enstrümanı mevcut
-        Instrument instrument = Instrument.builder()
-                .id(1L)
-                .ticker("THYAO")
-                .build();
-        when(instrumentRepository.findByTicker("THYAO")).thenReturn(Optional.of(instrument));
-
-        // İŞLEM (WHEN): Fiyat servisi çağrılır
         MarketPriceDto result = priceService.getPrice("THYAO");
 
-        // DOĞRULAMA (THEN):
         assertNotNull(result);
         assertEquals(0, BigDecimal.valueOf(293.50).compareTo(result.getCurrentPrice()));
-
-        // Çift Yönlü Kayıt (Dual-Write) doğrulaması:
-        // 1. Sonraki 60 saniye için Redis'e konmuş olmalı
-        verify(priceCacheService).putPrice(liveDto);
-        // 2. Gece mutabakatı ve geçmiş için PostgreSQL 'price_quotes' tablosuna yazılmış olmalı
+        verify(priceCacheService).putPrice(eq("THYAO"), eq(liveDto), eq(PriceCacheService.DEFAULT_PRICE_TTL));
         verify(priceQuoteRepository).save(any(PriceQuote.class));
     }
 
-    // ========================================================================
-    // TEST 3: Failover (Yahoo Çökünce Yedek Bigpara Devreye Girer)
-    // ========================================================================
     @Test
-    @DisplayName("3. Failover: Yahoo Finance çöktüğünde sistem anında yedek Bigpara'dan fiyatı kurtarmalı")
+    @DisplayName("3. Equity Failover: Yahoo çökerse yedek Bigpara devreye girmeli")
     void shouldFallbackToBigparaWhenYahooFails() {
-        // HAZIRLIK (GIVEN): Redis boş
         when(priceCacheService.getPrice("THYAO")).thenReturn(Optional.empty());
-
-        // 1. Sağlayıcı Yahoo bağlantı hatası fırlatıyor (Çöktü simülasyonu)
         when(yahooFinancePriceProvider.getPrice("THYAO"))
-                .thenThrow(new PriceProviderException("YAHOO", "THYAO", "Yahoo API bağlantı koptu (Simülasyon)"));
+                .thenThrow(new PriceProviderException("YAHOO", "THYAO", "Yahoo timeout"));
 
-        // 2. Yedek Sağlayıcı Bigpara sağlam ve anlık fiyatı döndürüyor
-        MarketPriceDto bigparaDto = MarketPriceDto.of(
-                "THYAO", 
-                BigDecimal.valueOf(293.50), 
-                BigDecimal.valueOf(285.50), 
-                "BIGPARA"
-        );
+        MarketPriceDto bigparaDto = MarketPriceDto.of("THYAO", BigDecimal.valueOf(293.50), BigDecimal.valueOf(285.50), "BIGPARA");
         when(bigparaPriceProvider.getPrice("THYAO")).thenReturn(bigparaDto);
+        when(instrumentRepository.findByTicker("THYAO")).thenReturn(Optional.of(Instrument.builder().id(1L).ticker("THYAO").build()));
 
-        Instrument instrument = Instrument.builder()
-                .id(1L)
-                .ticker("THYAO")
-                .build();
-        when(instrumentRepository.findByTicker("THYAO")).thenReturn(Optional.of(instrument));
-
-        // İŞLEM (WHEN): Fiyat istenir
         MarketPriceDto result = priceService.getPrice("THYAO");
 
-        // DOĞRULAMA (THEN):
         assertNotNull(result);
-        assertEquals("BIGPARA", result.getSource(), "Fiyatın kaynağı yedek Bigpara olmalı");
-        assertEquals(0, BigDecimal.valueOf(293.50).compareTo(result.getCurrentPrice()));
-
-        // Failover doğrulaması: Bigpara çağrılmış ve taze veri Redis/DB'ye aktarılmış olmalı
+        assertEquals("BIGPARA", result.getSource());
         verify(bigparaPriceProvider).getPrice("THYAO");
-        verify(priceCacheService).putPrice(bigparaDto);
+        verify(priceCacheService).putPrice(eq("THYAO"), eq(bigparaDto), eq(PriceCacheService.DEFAULT_PRICE_TTL));
         verify(priceQuoteRepository).save(any(PriceQuote.class));
     }
 
-    // ========================================================================
-    // TEST 4: Akıllı Yönlendirme (Döviz ve Repo için TCMB)
-    // ========================================================================
     @Test
-    @DisplayName("4. Routing: Döviz (USD) veya Repo faizi istendiğinde hisse sağlayıcılarına değil TCMB'ye gitmeli")
-    void shouldRouteToTcmbForFxAndRepo() {
-        // HAZIRLIK (GIVEN): Redis'te USD kuru yok
-        when(priceCacheService.getPrice("USD")).thenReturn(Optional.empty());
+    @DisplayName("4. Routing: Repo TCMB'ye (24h TTL), Döviz (USDTRY) birincil olarak Yahoo'ya yönlenmeli")
+    void shouldRouteRepoToTcmbAndFxToYahooPrimary() {
+        when(priceCacheService.getPrice("REPO")).thenReturn(Optional.empty());
+        MarketPriceDto repoDto = MarketPriceDto.ofRepo("REPO", new BigDecimal("0.370000"), "TCMB");
+        when(tcmbPriceProvider.getPrice("REPO")).thenReturn(repoDto);
+        when(instrumentRepository.findByTicker("REPO")).thenReturn(Optional.of(Instrument.builder().id(2L).ticker("REPO").build()));
 
-        MarketPriceDto usdDto = MarketPriceDto.of(
-                "USD", 
-                BigDecimal.valueOf(48.80), 
-                BigDecimal.valueOf(48.80), 
-                "TCMB"
-        );
-        when(tcmbPriceProvider.getPrice("USD")).thenReturn(usdDto);
+        MarketPriceDto repoRes = priceService.getPrice("REPO");
+        assertEquals("TCMB", repoRes.getSource());
+        verify(tcmbPriceProvider).getPrice("REPO");
+        verify(priceCacheService).putPrice(eq("REPO"), eq(repoDto), eq(PriceCacheService.REPO_RATE_TTL));
 
-        // İŞLEM (WHEN): USD kuru sorgulanır
-        MarketPriceDto result = priceService.getPrice("USD");
+        when(priceCacheService.getPrice("USDTRY")).thenReturn(Optional.empty());
+        MarketPriceDto yahooFx = MarketPriceDto.of("USDTRY", new BigDecimal("49.10"), new BigDecimal("48.80"), "YAHOO_FINANCE");
+        when(yahooFinancePriceProvider.getPrice("USDTRY")).thenReturn(yahooFx);
+        when(instrumentRepository.findByTicker("USDTRY")).thenReturn(Optional.of(Instrument.builder().id(3L).ticker("USDTRY").build()));
 
-        // DOĞRULAMA (THEN):
-        assertNotNull(result);
-        assertEquals("TCMB", result.getSource());
-        assertEquals("USD", result.getSymbol());
-
-        // Doğrudan TCMB çağrılmalı; hisse sağlayıcısı Yahoo'ya ASLA gidilmemeli
-        verify(tcmbPriceProvider).getPrice("USD");
-        verifyNoInteractions(yahooFinancePriceProvider);
+        MarketPriceDto fxRes = priceService.getPrice("USDTRY");
+        assertEquals("YAHOO_FINANCE", fxRes.getSource());
+        assertTrue(fxRes.getDailyChangeRatio().compareTo(BigDecimal.ZERO) > 0, "Canlı Yahoo FX getirisi sıfırdan farklı olmalı");
+        verify(yahooFinancePriceProvider).getPrice("USDTRY");
     }
 
-    // ========================================================================
-    // TEST 5: Son Kale (Tüm Dış İnternet Çöktüğünde DB Kapanışını Kurtarma)
-    // ========================================================================
     @Test
-    @DisplayName("5. Son Kale: Hem Yahoo hem Bigpara çökerse veritabanındaki son kayıt kurtarılmalı")
-    void shouldFallbackToDatabaseWhenAllExternalProvidersFail() {
-        // HAZIRLIK (GIVEN): Redis boş
+    @DisplayName("5. DB Fallback: Tüm sağlayıcılar çökerse DB'den dönmeli ama DB_FALLBACK tekrar Redis veya DB'ye yazılmamalı")
+    void shouldFallbackToDatabaseWithoutCachingOrPersistingBack() {
         when(priceCacheService.getPrice("THYAO")).thenReturn(Optional.empty());
-
-        // Hem Yahoo hem Bigpara aynı anda çöküyor (Global internet / dış API kesintisi)
         when(yahooFinancePriceProvider.getPrice("THYAO"))
                 .thenThrow(new PriceProviderException("YAHOO", "THYAO", "Yahoo kapalı"));
         when(bigparaPriceProvider.getPrice("THYAO"))
                 .thenThrow(new PriceProviderException("BIGPARA", "THYAO", "Bigpara kapalı"));
 
-        // PostgreSQL veritabanımızda dünkü işlem gününden kalma son geçerli fiyat kaydı var
-        Instrument instrument = Instrument.builder()
-                .id(1L)
-                .ticker("THYAO")
-                .build();
-
+        Instrument instrument = Instrument.builder().id(1L).ticker("THYAO").build();
         PriceQuote dbQuote = PriceQuote.builder()
                 .instrument(instrument)
                 .currentPrice(BigDecimal.valueOf(290.00))
                 .previousClose(BigDecimal.valueOf(285.00))
                 .dailyChangeRatio(BigDecimal.valueOf(0.017543))
                 .quoteTime(LocalDateTime.now().minusHours(2))
-                .source("DB_FALLBACK")
+                .source("YAHOO")
                 .build();
 
         when(priceQuoteRepository.findLatestByTickerWithInstrument(eq("THYAO"), any(PageRequest.class)))
                 .thenReturn(List.of(dbQuote));
 
-        // İŞLEM (WHEN): Fiyat istenir
         MarketPriceDto result = priceService.getPrice("THYAO");
 
-        // DOĞRULAMA (THEN): Sistem ÇÖKMEZ, veritabanındaki son bilinen fiyatla tahmine devam eder
         assertNotNull(result);
-        assertEquals("DB_FALLBACK", result.getSource(), "Kaynağın veritabanı yedeği olduğu belirtilmeli");
+        assertEquals("DB_FALLBACK", result.getSource());
         assertEquals(0, BigDecimal.valueOf(290.00).compareTo(result.getCurrentPrice()));
-
-        // Veritabanı sorgusunun yapıldığı teyit edilir
-        verify(priceQuoteRepository).findLatestByTickerWithInstrument(eq("THYAO"), any(PageRequest.class));
+        verify(priceCacheService, never()).putPrice(any());
+        verify(priceCacheService, never()).putPrice(anyString(), any(), any());
+        verify(priceQuoteRepository, never()).save(any());
     }
 
-    // ========================================================================
-    // TEST 6: TCMB Failover (TCMB Çökünce Dolar Kuru Yahoo Finance'ten Kurtarılır)
-    // ========================================================================
     @Test
-    @DisplayName("6. TCMB Failover: TCMB servisi çöktüğünde Dolar kuru (USD) otomatik olarak Yahoo Finance'ten kurtarılmalı")
-    void shouldFallbackToYahooWhenTcmbFailsForUsd() {
-        // HAZIRLIK (GIVEN): Redis boş
-        when(priceCacheService.getPrice("USD")).thenReturn(Optional.empty());
+    @DisplayName("6. FX Failover & Cache Key: Yahoo FX çökerse TCMB devreye girmeli ve istenen 'USDTRY' anahtarıyla önbelleklenmeli")
+    void shouldFallbackToTcmbWhenYahooFailsForFxAndCacheUnderRequestedKey() {
+        when(priceCacheService.getPrice("USDTRY")).thenReturn(Optional.empty());
+        when(yahooFinancePriceProvider.getPrice("USDTRY"))
+                .thenThrow(new PriceProviderException("YAHOO", "USDTRY", "Yahoo FX timeout"));
 
-        // TCMB bağlantı hatası veriyor (Çöktü simülasyonu)
-        when(tcmbPriceProvider.getPrice("USD"))
-                .thenThrow(new PriceProviderException("TCMB", "USD", "TCMB XML sunucusu yanıt vermedi"));
+        MarketPriceDto tcmbUsdDto = MarketPriceDto.of("USD", BigDecimal.valueOf(48.85), BigDecimal.valueOf(48.85), "TCMB");
+        when(tcmbPriceProvider.getPrice("USDTRY")).thenReturn(tcmbUsdDto);
+        when(instrumentRepository.findByTicker("USDTRY")).thenReturn(Optional.of(Instrument.builder().id(3L).ticker("USDTRY").build()));
 
-        // Yedek sağlayıcı Yahoo Finance canlı Dolar kurunu (USDTRY=X) veriyor
-        MarketPriceDto yahooUsdDto = MarketPriceDto.of(
-                "USD",
-                BigDecimal.valueOf(48.85),
-                BigDecimal.valueOf(48.80),
-                "YAHOO"
-        );
-        when(yahooFinancePriceProvider.getPrice("USD")).thenReturn(yahooUsdDto);
+        MarketPriceDto result = priceService.getPrice("USDTRY");
 
-        Instrument instrument = Instrument.builder()
-                .id(1L)
-                .ticker("USD")
-                .build();
-        when(instrumentRepository.findByTicker("USD")).thenReturn(Optional.of(instrument));
-
-        // İŞLEM (WHEN): USD kuru istenir
-        MarketPriceDto result = priceService.getPrice("USD");
-
-        // DOĞRULAMA (THEN):
         assertNotNull(result);
-        assertEquals("YAHOO_FX_FALLBACK", result.getSource(), "Kaynağın Yahoo FX yedeği olduğu doğrulanmalı");
-        assertEquals(0, BigDecimal.valueOf(48.85).compareTo(result.getCurrentPrice()));
+        assertEquals("TCMB_FX_FALLBACK", result.getSource());
+        assertEquals("USDTRY", result.getSymbol());
+        verify(priceCacheService).putPrice(eq("USDTRY"), any(MarketPriceDto.class), eq(PriceCacheService.DEFAULT_PRICE_TTL));
+    }
 
-        // TCMB'nin denendiği ve Yahoo'nun kurtardığı doğrulanır
-        verify(tcmbPriceProvider).getPrice("USD");
-        verify(yahooFinancePriceProvider).getPrice("USD");
-        verify(priceCacheService).putPrice(any(MarketPriceDto.class));
-        verify(priceQuoteRepository).save(any(PriceQuote.class));
+    @Test
+    @DisplayName("7. Batch getPrices: Eksik semboller varlık sınıfına göre gruplanıp toplu çekilmeli")
+    void shouldBatchFetchMissingSymbolsByAssetClass() {
+        when(priceCacheService.getPrices(anyList())).thenReturn(Map.of());
+        when(yahooFinancePriceProvider.getPrices(List.of("THYAO", "ASELS"))).thenReturn(List.of(
+                MarketPriceDto.of("THYAO", BigDecimal.valueOf(300), BigDecimal.valueOf(295), "YAHOO"),
+                MarketPriceDto.of("ASELS", BigDecimal.valueOf(70), BigDecimal.valueOf(69), "YAHOO")
+        ));
+        when(yahooFinancePriceProvider.getPrices(List.of("USDTRY"))).thenReturn(List.of(
+                MarketPriceDto.of("USDTRY", BigDecimal.valueOf(49), BigDecimal.valueOf(48.5), "YAHOO")
+        ));
+        when(tcmbPriceProvider.getPrices(List.of("REPO"))).thenReturn(List.of(
+                MarketPriceDto.ofRepo("REPO", new BigDecimal("0.370000"), "TCMB")
+        ));
+
+        Map<String, MarketPriceDto> result = priceService.getPrices(List.of("THYAO", "ASELS", "USDTRY", "REPO"));
+
+        assertEquals(4, result.size());
+        verify(yahooFinancePriceProvider, times(1)).getPrices(List.of("THYAO", "ASELS"));
+        verify(yahooFinancePriceProvider, times(1)).getPrices(List.of("USDTRY"));
+        verify(tcmbPriceProvider, times(1)).getPrices(List.of("REPO"));
     }
 }

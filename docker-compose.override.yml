@@ -1,0 +1,13 @@
+services:
+  backend:
+    environment:
+      - SPRING_PROFILES_ACTIVE=dev
+
+  frontend:
+    build:
+      target: deps
+    command: npm run dev
+    volumes:
+      - ./fonmap-frontend:/app
+      - /app/node_modules
+      - /app/.next

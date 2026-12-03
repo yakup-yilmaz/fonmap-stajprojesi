@@ -2,6 +2,7 @@ package com.fonmap.api.security;
 
 import com.fonmap.domain.entity.AdminUser;
 import com.fonmap.infrastructure.repository.AdminUserRepository;
+import jakarta.validation.constraints.NotBlank;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -10,32 +11,19 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
- * =========================================================================================
- * 🔑 KİMLİK DOĞRULAMA VE OTURUM İŞ MANTIĞI SERVİSİ (AuthService)
- * =========================================================================================
- *
- * 📌 NE İŞE YARAR? (JUNIOR MÜHENDİS REHBERİ):
- * Bu servis, sistemimizin "Güvenlik Amiri"dir.
- * Kullanıcı arayüzünden gönderilen kullanıcı adı ve şifreyi alır,
- * veritabanındaki (admin_users tablosu) BCrypt ile şifrelenmiş kayıtla kıyaslar.
- *
- * Şifre doğruysa ve hesap aktifse; JwtService'i çağırarak 24 saat geçerli
- * kriptografik bir JWT Bearer token üretir ve istemciye teslim eder.
- *
- * 🛡️ GÜVENLİK İLKELERİ:
- * 1. Sabit Zamanlı Şifre Kontrolü (Timing Attack Koruması):
- *    Kullanıcı adı bulunamadığında dahi genel bir "Geçersiz kullanıcı adı veya şifre"
- *    mesajı verilerek sistemde hangi kullanıcı adlarının var olduğu dışarı sızdırılmaz.
- * 2. BCrypt Doğrulaması:
- *    passwordEncoder.matches(hamŞifre, hashlenmişŞifre) metodu kullanılarak
- *    şifreler asla düz metin kıyaslanmaz.
+ * Admin kimlik doğrulama ve profil servisi (sabit süreli BCrypt kontrolü ve fail-closed rol doğrulaması içerir).
  */
 @Service
 @Slf4j
 public class AuthService {
+
+    // Kullanıcı bulunamadığında yanıt süresi farkıyla hesap taramasını (timing attack) önlemek için sabit dummy hash
+    private static final String DUMMY_BCRYPT_HASH =
+            "$2a$10$dXJ3SW6G7P50lGmMkkmwe.20cQQubK3.HZWzG3YB1tlRy.fqvM/BG";
 
     private final AdminUserRepository adminUserRepository;
     private final PasswordEncoder passwordEncoder;
@@ -50,96 +38,82 @@ public class AuthService {
         this.jwtService = jwtService;
     }
 
-    /**
-     * 1. GÖREV: Kullanıcı Girişini Doğrular ve JWT Token Üretir.
-     *
-     * @param request Kullanıcı adı ve şifre içeren giriş isteği
-     * @return 24 saat geçerli JWT token ve kullanıcı profil bilgileri
-     */
     @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
-        if (request == null || request.username() == null || request.password() == null) {
+        if (request == null || request.username() == null || request.username().isBlank()
+                || request.password() == null || request.password().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Kullanıcı adı ve şifre zorunludur!");
         }
 
         String username = request.username().trim();
-        log.info("[AuthService] Kullanıcı '{}' için giriş denemesi yapılıyor...", username);
+        Optional<AdminUser> userOpt = adminUserRepository.findByUsername(username);
+        if (userOpt.isEmpty()) {
+            passwordEncoder.matches(request.password(), DUMMY_BCRYPT_HASH);
+            log.warn("[AuthService] Giriş başarısız: Kullanıcı '{}' bulunamadı.", username);
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Geçersiz kullanıcı adı veya şifre!");
+        }
 
-        // 1. ADIM: Kullanıcıyı veritabanında ara
-        AdminUser adminUser = adminUserRepository.findByUsername(username)
-                .orElseThrow(() -> {
-                    log.warn("[AuthService] Giriş başarısız: Kullanıcı '{}' bulunamadı.", username);
-                    return new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Geçersiz kullanıcı adı veya şifre!");
-                });
+        AdminUser adminUser = userOpt.get();
+        boolean passwordMatches = passwordEncoder.matches(request.password(), adminUser.getPasswordHash());
+        if (!passwordMatches) {
+            log.warn("[AuthService] Giriş başarısız: Hatalı şifre (username='{}')", username);
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Geçersiz kullanıcı adı veya şifre!");
+        }
 
-        // 2. ADIM: Hesap aktiflik kontrolü
         if (!Boolean.TRUE.equals(adminUser.getIsActive())) {
             log.warn("[AuthService] Giriş engellendi: Kullanıcı hesabı pasif (username='{}')", username);
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Bu kullanıcı hesabı devre dışı bırakılmıştır.");
         }
 
-        // 3. ADIM: BCrypt şifre hash kontrolü
-        boolean passwordMatches = passwordEncoder.matches(request.password(), adminUser.getPasswordHash());
-        if (!passwordMatches) {
-            log.warn("[AuthService] Giriş başarısız: Hatalı şifre girildi (username='{}')", username);
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Geçersiz kullanıcı adı veya şifre!");
+        if (adminUser.getRole() == null) {
+            log.error("[AuthService] Giriş engellendi: Kullanıcının yetki rolü tanımlı değil (username='{}')", username);
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Kullanıcı yetki rolü tanımlanmamıştır.");
         }
 
-        // 4. ADIM: 24 saatlik geçerli JWT token üret
-        String roleName = adminUser.getRole() != null ? adminUser.getRole().name() : "ROLE_ADMIN";
+        String roleName = adminUser.getRole().name();
         String token = jwtService.generateToken(adminUser.getUsername(), roleName);
-
         log.info("[AuthService] Giriş başarılı: Kullanıcı='{}', Rol='{}'", adminUser.getUsername(), roleName);
 
-        return new LoginResponse(
-                token,
-                "Bearer",
-                86400L, // 24 Saat (saniye cinsinden)
-                adminUser.getUsername(),
-                roleName
-        );
+        return new LoginResponse(token, "Bearer", jwtService.getExpirationSeconds(), adminUser.getUsername(), roleName);
     }
 
-    /**
-     * 2. GÖREV: Giriş Yapmış Olan Aktif Kullanıcının Profil Bilgisini Döner.
-     *
-     * @param username JWT token'dan çıkarılan kullanıcı adı
-     * @return Kullanıcı profil detayları
-     */
     @Transactional(readOnly = true)
     public UserProfileResponse getCurrentUserProfile(String username) {
         AdminUser adminUser = adminUserRepository.findByUsername(username)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Kullanıcı profili bulunamadı!"));
 
+        if (!Boolean.TRUE.equals(adminUser.getIsActive())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Bu kullanıcı hesabı devre dışı bırakılmıştır.");
+        }
+
+        if (adminUser.getRole() == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Kullanıcı yetki rolü tanımlanmamıştır.");
+        }
+
         return new UserProfileResponse(
                 adminUser.getId(),
                 adminUser.getUsername(),
                 adminUser.getRole().name(),
-                adminUser.getCreatedAt()
-        );
+                adminUser.getCreatedAt());
     }
 
-    // =========================================================================================
-    // 📦 DTO RECORD MODELLERİ
-    // =========================================================================================
-
     public record LoginRequest(
-            String username,
-            String password
-    ) {}
+            @NotBlank(message = "Kullanıcı adı zorunludur.") String username,
+            @NotBlank(message = "Şifre zorunludur.") String password) {
+    }
 
     public record LoginResponse(
             String accessToken,
             String tokenType,
             long expiresInSeconds,
             String username,
-            String role
-    ) {}
+            String role) {
+    }
 
     public record UserProfileResponse(
             UUID id,
             String username,
             String role,
-            LocalDateTime createdAt
-    ) {}
+            LocalDateTime createdAt) {
+    }
 }

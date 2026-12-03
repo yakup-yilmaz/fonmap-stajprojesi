@@ -1,26 +1,26 @@
 package com.fonmap.infrastructure.client.kap;
 
+import com.fonmap.infrastructure.client.kap.dto.KapDisclosureMetadata;
 import com.fonmap.infrastructure.client.kap.dto.KapPdfDto;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * KapClientTest — KAP PDF İstemcisi ve SHA-256 İdempotency Testleri
- * =================================================================
- *
- * Bu test sınıfı;
- * 1. Saf Birim Testleri: CI/CD ortamında herhangi bir dış dosyaya veya ağa
- *    bağımlı olmadan SHA-256 hash motorunu ve URL ayıklama mantığını doğrular.
- * 2. Yerel Entegrasyon Testleri: Eğer yerel makinede 'samples/' klasörü mevcutsa
- *    7 fonun gerçek PDF'lerini okuyarak tam doğrulamayı icra eder; 'samples/'
- *    bulunmayan CI/CD ortamlarında ise testi güvenle atlar (skip).
+ * {@link KapClient} için SHA-256, bildirim seçimi ve yerel örnek PDF okuma testleri.
  */
 class KapClientTest {
 
@@ -31,19 +31,13 @@ class KapClientTest {
         kapClient = new KapClient();
     }
 
-    // =========================================================================
-    // SAF BİRİM TESTLERİ (CI/CD Dostu — Harici Dosya Bağımsız)
-    // =========================================================================
-
     @Test
     @DisplayName("Standart SHA-256 Vektör Testi: Boş Verinin Bilinen Kriptografik Özeti")
     void testSha256KnownVector() {
-        // Kriptografide boş bayt dizisinin ("") SHA-256 özeti evrensel olarak sabittir:
-        // e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        // Boş bayt dizisinin standart SHA-256 özeti
         String emptySha256 = kapClient.calculateSha256(new byte[0]);
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", emptySha256);
 
-        // Null bayt dizisi de güvenli şekilde boş dizi gibi ele alınmalıdır
         String nullSha256 = kapClient.calculateSha256(null);
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", nullSha256);
     }
@@ -78,24 +72,110 @@ class KapClientTest {
         assertEquals("TTE_kap_raporu.pdf", fallbackName);
     }
 
-    // =========================================================================
-    // YEREL ENTEGRASYON TESTLERİ (samples/ Klasörü Varsa Çalışır, Yoksa Atlar)
-    // =========================================================================
+    @Test
+    @DisplayName("byCriteria JSON seçiminde en güncel (publishDate, disclosureIndex) Portföy Dağılım Raporu seçilmeli")
+    void testSelectLatestPortfolioDisclosure_PicksNewestIgnoringNoise() {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-11-10T09:00:00Z"), ZoneId.of("Europe/Istanbul"));
+        String json = """
+                [
+                  {
+                    "disclosureIndex": 1500001,
+                    "subject": "Portföy Dağılım Raporu",
+                    "summary": "Ağustos 2026 Portföy Dağılım Raporu",
+                    "publishDate": "02.09.2026 11:20:00",
+                    "year": "2026",
+                    "period": "Ağustos"
+                  },
+                  {
+                    "disclosureIndex": 1599999,
+                    "subject": "Toplam Gider Oranı Bilgileri - Portföy Dağılım",
+                    "summary": "Komisyon ve gider bilgileri",
+                    "publishDate": "Bugün 18:00:00",
+                    "year": "2026",
+                    "period": "Ekim"
+                  },
+                  {
+                    "disclosureIndex": 1500200,
+                    "subject": "Portföy Dağılım Raporu",
+                    "summary": "Ekim 2026 Portföy Dağılım Raporu",
+                    "publishDate": "03.11.2026 14:15:30",
+                    "year": "2026",
+                    "period": "Ekim"
+                  },
+                  {
+                    "disclosureIndex": 1500250,
+                    "subject": "Portföy Dağılım Raporu",
+                    "summary": "Ekim 2026 Düzeltme Portföy Dağılım Raporu",
+                    "publishDate": "03.11.2026 14:15:30",
+                    "year": "2026",
+                    "period": "Ekim"
+                  },
+                  {
+                    "disclosureIndex": 1500100,
+                    "subject": "Portföy Dağılım Raporu",
+                    "summary": "Eylül 2026 Portföy Dağılım Raporu",
+                    "publishDate": "02.10.2026 12:13:00",
+                    "year": "2026",
+                    "period": "Eylül"
+                  }
+                ]
+                """;
+
+        Optional<KapDisclosureMetadata> selected = kapClient.selectLatestPortfolioDisclosure(json, fixedClock);
+        assertTrue(selected.isPresent());
+        KapDisclosureMetadata meta = selected.get();
+        assertEquals("1500250", meta.disclosureId());
+        assertEquals(LocalDateTime.of(2026, 11, 3, 14, 15, 30), meta.publishDate());
+        assertEquals(LocalDate.of(2026, 10, 31), meta.derivedPeriodDate());
+    }
 
     @Test
+    @DisplayName("KAP publishDate Türkçe göreli tarihler (Bugün/Dün) ve formatları doğru ayrıştırılmalı")
+    void testParseKapPublishDate_RelativeAndStandardFormats() {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-11-10T09:00:00Z"), ZoneId.of("Europe/Istanbul"));
+
+        assertEquals(LocalDateTime.of(2026, 11, 10, 14, 35, 10),
+                KapClient.parseKapPublishDate("Bugün 14:35:10", fixedClock));
+        assertEquals(LocalDateTime.of(2026, 11, 9, 17, 0, 0),
+                KapClient.parseKapPublishDate("Dün 17:00:00", fixedClock));
+        assertEquals(LocalDateTime.of(2026, 10, 5, 16, 45, 12),
+                KapClient.parseKapPublishDate("05.10.2026 16:45:12", fixedClock));
+        assertEquals(LocalDateTime.of(2026, 10, 5, 16, 45, 0),
+                KapClient.parseKapPublishDate("05.10.26 16:45", fixedClock));
+        assertNull(KapClient.parseKapPublishDate("gecersiz-tarih", fixedClock));
+    }
+
+    @Test
+    @DisplayName("KAP year/period/summary alanlarından dönem sonu tarihi türetilmeli ve belirsiz ifadeler ay sanılmamalı")
+    void testDerivePeriodEndDate() {
+        assertEquals(LocalDate.of(2026, 9, 30), KapClient.derivePeriodEndDate("2026", "Eylül", ""));
+        assertEquals(LocalDate.of(2026, 10, 31),
+                KapClient.derivePeriodEndDate("2026", "3. Aylık", "Ekim 2026 Portföy Dağılım Raporu"));
+        assertEquals(LocalDate.of(2026, 9, 30), KapClient.derivePeriodEndDate("", "", "2026/09"));
+        assertNull(KapClient.derivePeriodEndDate("2026", "3. Aylık", "Üçüncü çeyrek raporu"));
+    }
+
+    @Test
+    @DisplayName("PDF magic byte (%PDF-) doğrulaması sahte HTML yanıtları reddetmeli")
+    void testIsValidPdf() {
+        assertTrue(KapClient.isValidPdf("%PDF-1.7\n...".getBytes(StandardCharsets.ISO_8859_1)));
+        assertFalse(KapClient.isValidPdf("<html><body>WAF Error</body></html>".getBytes(StandardCharsets.UTF_8)));
+        assertFalse(KapClient.isValidPdf(new byte[2]));
+        assertFalse(KapClient.isValidPdf(null));
+    }
+
+    @Test
+    @Tag("integration")
     @DisplayName("7 Fonun Tamamı İçin 'samples/' Klasöründen Yerel PDF Okuma ve SHA-256 Testi")
     void testLoadFromLocalSample_AllSevenFunds() {
-        // CI veya 'samples/' bulunmayan ortamlarda testi güvenle atla
         Assumptions.assumeTrue(kapClient.hasLocalSamples(),
                 "'samples/' klasörü bulunamadı (CI ortamı). Bu yerel geliştirme testi atlanıyor.");
 
-        // Projemizin kapsamındaki 7 resmi başlangıç fonu
         List<String> fundCodes = List.of("THF", "TLY", "TMV", "DOH", "TTE", "DFI", "KHA");
 
         for (String fundCode : fundCodes) {
             KapPdfDto dto = kapClient.loadFromLocalSample(fundCode);
 
-            // 1. DTO ve içerik doğrulamaları
             assertNotNull(dto, fundCode + " için DTO null olamaz");
             assertEquals(fundCode, dto.getFundCode());
             assertNotNull(dto.getFileName(), "Dosya adı null olamaz");
@@ -103,13 +183,11 @@ class KapClientTest {
                     "Dosya adı fon koduyla başlamalı: " + dto.getFileName());
             assertEquals("LOCAL_SAMPLE", dto.getSource());
 
-            // 2. Binary içerik boyutu kontrolleri
             assertFalse(dto.isEmpty(), "PDF içeriği boş olamaz");
             assertTrue(dto.getSizeInBytes() > 10_000,
                     fundCode + " PDF boyutu 10KB'dan büyük olmalıdır. Mevcut: " + dto.getSizeInBytes());
             assertTrue(dto.getSizeInKb() > 10.0);
 
-            // 3. SHA-256 Kriptografik Parmak İzi Doğrulamaları
             String sha256 = dto.getSha256Hash();
             assertNotNull(sha256, "SHA-256 hash boş olamaz");
             assertEquals(64, sha256.length(), "SHA-256 tam 64 karakter (256-bit) olmalıdır");
@@ -122,17 +200,15 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Deterministik SHA-256 Testi: Aynı Dosya İçin Peş Peşe Hesaplanan Hash'ler Birebir Eşit Olmalıdır")
     void testDeterministicSha256() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(),
                 "'samples/' klasörü bulunamadı (CI ortamı). Bu yerel geliştirme testi atlanıyor.");
 
-        // 1. İlk okuma
         KapPdfDto firstRun = kapClient.loadFromLocalSample("THF");
-        // 2. İkinci okuma
         KapPdfDto secondRun = kapClient.loadFromLocalSample("THF");
 
-        // Deterministik kontrol: Dosya baytları değişmediği sürece hash ASLA değişmemelidir
         assertNotNull(firstRun.getSha256Hash());
         assertNotNull(secondRun.getSha256Hash());
         assertEquals(firstRun.getSha256Hash(), secondRun.getSha256Hash(),
@@ -141,12 +217,12 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Mevcut Olmayan Fon Kodu İstendiğinde Kontrollü Hata Fırlatma Testi")
     void testNonExistentFund_ThrowsException() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(),
                 "'samples/' klasörü bulunamadı (CI ortamı). Bu yerel geliştirme testi atlanıyor.");
 
-        // Sistemde "BILINMEYEN" kodlu bir örnek dosya yoktur
         Exception exception = assertThrows(RuntimeException.class, () -> {
             kapClient.loadFromLocalSample("BILINMEYEN");
         });
@@ -155,6 +231,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Yerel Örnek PDF Yükleme Testi (samples/ klasörü varsa)")
     void testLoadFromLocalSample() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(),
@@ -170,6 +247,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("7 Fonun Tamamı İçin Otomatik fetchPdf Testi (KAP Keşfi veya Yerel Fallback)")
     void testFetchPdf_AllSevenFunds() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(),
@@ -188,6 +266,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Güvenlik Testi: loadSpecificSampleFile ile Path Traversal Denemesi Engellenmeli")
     void testLoadSpecificSampleFile_PathTraversalBlocked() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(), "'samples/' klasörü bulunamadı.");
@@ -198,6 +277,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("HATA 2 Testi: hasSamplePdfForFund Fon Bazında Dosya Varlığını Doğru Tespit Etmeli")
     void testHasSamplePdfForFund() {
         Assumptions.assumeTrue(kapClient.hasLocalSamples(), "'samples/' klasörü bulunamadı.");
@@ -224,6 +304,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("HATA 2 Testi: Canlıda ve Diskte Olmayan Fon İçin Yanıltıcı Samples Hatası Yerine Açıklayıcı Hata Fırlatılmalı")
     void testFetchPdf_ThrowsCleanInformativeException_WhenNoReportAndNoSample() {
         try {
@@ -240,6 +321,7 @@ class KapClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("HATA 4 Testi: Unvan (fundTitle) null Olduğunda Arama Rotası 1. Sayfa Fallback'i Çalışmalı")
     void testDiscoverFromSearchRoute_WorksWhenFundTitleNull() {
         try {

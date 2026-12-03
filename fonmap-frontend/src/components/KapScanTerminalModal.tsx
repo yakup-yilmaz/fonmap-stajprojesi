@@ -7,16 +7,16 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  Download,
   Copy,
   Check,
 } from 'lucide-react';
 import { triggerAutoDiscovery } from '@/lib/api';
+import { UploadReportResponse } from '@/types/fonmap';
 
 interface KapScanTerminalModalProps {
   fundCode: string | null;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (info?: { alreadyImported?: boolean; message?: string }) => void;
 }
 
 interface LogEntry {
@@ -25,27 +25,44 @@ interface LogEntry {
   text: string;
 }
 
-export default function KapScanTerminalModal({
+export default function KapScanTerminalModal(props: KapScanTerminalModalProps) {
+  if (!props.fundCode) return null;
+  return (
+    <KapScanTerminalModalContent
+      key={props.fundCode}
+      fundCode={props.fundCode}
+      onClose={props.onClose}
+      onSuccess={props.onSuccess}
+    />
+  );
+}
+
+function KapScanTerminalModalContent({
   fundCode,
   onClose,
   onSuccess,
-}: KapScanTerminalModalProps) {
+}: {
+  fundCode: string;
+  onClose: () => void;
+  onSuccess: (info?: { alreadyImported?: boolean; message?: string }) => void;
+}) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [isFinished, setIsFinished] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [copied, setCopied] = useState(false);
   const terminalBottomRef = useRef<HTMLDivElement>(null);
+  const onSuccessRef = useRef(onSuccess);
 
   useEffect(() => {
-    if (!fundCode) return;
+    onSuccessRef.current = onSuccess;
+  }, [onSuccess]);
 
+  useEffect(() => {
     let isCancelled = false;
-    setLogs([]);
-    setIsFinished(false);
-    setHasError(false);
 
     const now = () =>
       new Date().toLocaleTimeString('tr-TR', {
+        timeZone: 'Europe/Istanbul',
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
@@ -84,24 +101,24 @@ export default function KapScanTerminalModal({
           400
         );
 
-        // Gerçek Backend API'yi çağır
-        let reportResult: any = null;
+        let reportResult: UploadReportResponse | null = null;
         try {
           reportResult = await triggerAutoDiscovery(fundCode!);
-        } catch (apiErr: any) {
+        } catch (apiErr: unknown) {
+          const message = apiErr instanceof Error ? apiErr.message : 'Bilinmeyen hata';
           await addLog(
             'error',
-            `[KAP_FAIL] ❌ Otomatik keşif başarısız oldu: ${apiErr?.message || 'Bilinmeyen hata'}`,
+            `[KAP_FAIL] Otomatik keşif başarısız oldu: ${message}`,
             400
           );
           await addLog(
             'info',
-            `[FALLBACK_INFO] 💡 Not: Fonun KAP bildirim formatı (örn. Borçlanma/Para Piyasası) özel tablo düzeni gerektiriyor olabilir veya KAP'ta henüz standart hisse tablosu bulunmamaktadır.`,
+            `[FALLBACK_INFO] Not: Fonun KAP bildirim formatı özel tablo düzeni gerektiriyor olabilir veya KAP'ta henüz standart portföy tablosu bulunmamaktadır.`,
             400
           );
           await addLog(
             'info',
-            `[ACTION] 📄 Yönetim tablosundaki 'PDF Yükle' butonu ile fonun aylık portföy dağılım PDF'ini doğrudan sisteme işleyebilirsiniz.`,
+            `[ACTION] Yönetim tablosundaki 'PDF Ekle' butonu ile fonun aylık portföy dağılım PDF'ini doğrudan sisteme işleyebilirsiniz.`,
             400
           );
           if (!isCancelled) {
@@ -111,7 +128,6 @@ export default function KapScanTerminalModal({
           return;
         }
 
-        // Eğer başarılı olduysa gerçek verileri logla:
         const isAlreadyImported = Boolean(reportResult?.alreadyImported) ||
           Boolean(reportResult?.message?.includes('korundu')) ||
           Boolean(reportResult?.message?.includes('zaten'));
@@ -120,34 +136,39 @@ export default function KapScanTerminalModal({
         if (isAlreadyImported) {
           await addLog(
             'info',
-            `[ARCHIVE] ℹ️ KAP ve sistem arşivi denetlendi: Güncel resmi rapor doğrulandı.`,
+            `[ARCHIVE] KAP ve sistem arşivi denetlendi: Güncel resmi rapor doğrulandı.`,
             400
           );
           await addLog(
             'info',
-            `[STATUS] ℹ️ ${reportResult?.message || 'Rapor zaten sistemde kayıtlı ve çalışan portföy aktif (Mükerrer aktarım atlandı).'}`,
+            `[STATUS] ${reportResult?.message || 'Rapor zaten sistemde kayıtlı ve çalışan portföy aktif (Mükerrer aktarım atlandı).'}`,
             300
           );
           await addLog(
             'parse',
-            `[EXTRACT] 🎯 Mevcut Portföy Dönemi: ${reportResult?.snapshotDate ?? '—'} | Hisse Payı: ${reportResult?.stockRatio != null ? '%' + (Number(reportResult.stockRatio) * 100).toFixed(1) : '—'}`,
+            `[EXTRACT] Mevcut Portföy Dönemi: ${reportResult?.snapshotDate ?? '—'} | Hisse Payı: ${reportResult?.stockRatio != null ? '%' + (Number(reportResult.stockRatio) * 100).toFixed(1) : '—'}`,
             400
           );
           await addLog(
             'db',
-            `[IDEMPOTENT] 🛡️ Mükerrer veri yazımı engellendi (Kayıt atlandı, mevcut portföy ağırlıkları aktif).`,
+            `[IDEMPOTENT] Mükerrer veri yazımı engellendi (Kayıt atlandı, mevcut portföy ağırlıkları aktif).`,
+            300
+          );
+          await addLog(
+            'success',
+            `[COMPLETE] '${fundCode}' portföyü zaten güncel (değişiklik yapılmadı).`,
             300
           );
         } else {
           await addLog(
             'search',
             isNewKap
-              ? `[FOUND] 📄 KAP'ta yeni bildirim tespit edildi ve PDF başarıyla indirildi!`
-              : `[FOUND] 📄 KAP ve sistem arşivi denetlendi: Güncel resmi rapor doğrulandı.`,
+              ? `[FOUND] KAP'ta yeni bildirim tespit edildi ve PDF başarıyla indirildi!`
+              : `[FOUND] KAP ve sistem arşivi denetlendi: Güncel resmi rapor doğrulandı.`,
             400
           );
           if (reportResult?.message) {
-            await addLog('info', `[STATUS] ℹ️ ${reportResult.message}`, 300);
+            await addLog('info', `[STATUS] ${reportResult.message}`, 300);
           }
           await addLog(
             'parse',
@@ -156,41 +177,43 @@ export default function KapScanTerminalModal({
           );
           await addLog(
             'parse',
-            `[EXTRACT] 🎯 Rapor Dönemi: ${reportResult?.snapshotDate ?? '—'} | Hisse Payı: ${reportResult?.stockRatio != null ? '%' + (Number(reportResult.stockRatio) * 100).toFixed(1) : '—'}`,
+            `[EXTRACT] Rapor Dönemi: ${reportResult?.snapshotDate ?? '—'} | Hisse Payı: ${reportResult?.stockRatio != null ? '%' + (Number(reportResult.stockRatio) * 100).toFixed(1) : '—'}`,
             400
           );
           if (reportResult?.totalNetAssetValue) {
             await addLog(
               'db',
-              `[PERSIST] 💾 Toplam Net Portföy Değeri: ${(reportResult.totalNetAssetValue / 1_000_000).toFixed(1)} Milyon ₺ veritabanına işlendi.`,
+              `[PERSIST] Toplam Net Portföy Değeri: ${(reportResult.totalNetAssetValue / 1_000_000).toFixed(1)} Milyon ₺ veritabanına işlendi.`,
               300
             );
           }
+          await addLog(
+            'db',
+            `[CACHE] '${fundCode}' için tahmin ve backtest önbelleği tazelendi.`,
+            300
+          );
+          await addLog(
+            'success',
+            `[COMPLETE] '${fundCode}' portföyü başarıyla senkronize edildi!`,
+            300
+          );
         }
-        await addLog(
-          'db',
-          `[CACHE] Redis: 'fonmap:prices' ve 'fonmap:estimates:${fundCode}' önbelleği tazelendi.`,
-          300
-        );
-        await addLog(
-          'success',
-          `[COMPLETE] ✅ '${fundCode}' portföyü başarıyla senkronize edildi!`,
-          300
-        );
 
         if (!isCancelled) {
           setIsFinished(true);
-          onSuccess();
+          onSuccessRef.current({ alreadyImported: isAlreadyImported, message: reportResult?.message });
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
         if (!isCancelled) {
           setHasError(true);
+          setIsFinished(true);
           setLogs((prev) => [
             ...prev,
             {
               timestamp: now(),
               type: 'error',
-              text: `[FATAL] KAP taraması sırasında hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
+              text: `[FATAL] KAP taraması sırasında hata oluştu: ${message}`,
             },
           ]);
         }
@@ -204,12 +227,9 @@ export default function KapScanTerminalModal({
     };
   }, [fundCode]);
 
-  // Otomatik aşağı kaydırma
   useEffect(() => {
     terminalBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs]);
-
-  if (!fundCode) return null;
 
   const handleCopyLogs = () => {
     const textToCopy = logs
@@ -223,7 +243,6 @@ export default function KapScanTerminalModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
       <div className="relative w-full max-w-3xl rounded-2xl border border-slate-700 bg-slate-950 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        {/* TERMİNAL ÜST BAR (MACOS / LINUX STİLİ) */}
         <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-4 py-3">
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-1.5">
@@ -260,7 +279,6 @@ export default function KapScanTerminalModal({
           </div>
         </div>
 
-        {/* TERMİNAL GÖVDE (LOG ÇIKTISI) */}
         <div className="flex-1 overflow-y-auto p-5 font-mono text-xs text-slate-300 space-y-2 bg-[#050810] min-h-[300px]">
           {logs.map((log, index) => {
             let color = 'text-slate-300';
@@ -291,23 +309,22 @@ export default function KapScanTerminalModal({
           <div ref={terminalBottomRef} />
         </div>
 
-        {/* TERMİNAL ALT DURUM ÇUBUĞU */}
         <div className="border-t border-slate-800 bg-slate-900/90 px-5 py-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs">
-            {isFinished ? (
-              <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-                <CheckCircle2 className="h-4 w-4" />
-                <span>Senkronizasyon Tamamlandı</span>
-              </span>
-            ) : hasError ? (
+            {hasError ? (
               <span className="flex items-center gap-1.5 text-rose-400 font-semibold">
                 <AlertCircle className="h-4 w-4" />
                 <span>İşlem Sırasında Hata Oluştu</span>
               </span>
+            ) : isFinished ? (
+              <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
+                <CheckCircle2 className="h-4 w-4" />
+                <span>Senkronizasyon Tamamlandı</span>
+              </span>
             ) : (
               <span className="flex items-center gap-1.5 text-slate-400">
                 <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
-                <span>KAP ve OCR Motoru Çalışıyor...</span>
+                <span>KAP ve Parser Motoru Çalışıyor...</span>
               </span>
             )}
           </div>
@@ -315,12 +332,18 @@ export default function KapScanTerminalModal({
           <button
             onClick={onClose}
             className={`rounded-xl px-5 py-2 text-xs font-bold transition-all ${
-              isFinished
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+              hasError
+                ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-600/30'
+                : isFinished
+                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
             }`}
           >
-            {isFinished ? 'Tamamlandı (Pencereyi Kapat)' : 'Arka Plana Al'}
+            {hasError
+              ? 'Kapat'
+              : isFinished
+                ? 'Tamamlandı (Pencereyi Kapat)'
+                : 'Arka Plana Al'}
           </button>
         </div>
       </div>

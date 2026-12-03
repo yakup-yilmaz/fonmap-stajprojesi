@@ -3,6 +3,7 @@ package com.fonmap.infrastructure.client.tefas;
 import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -13,12 +14,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * TefasClientTest — TEFAS İstemcisi ve JSON Ayrıştırma Birim Testleri
- * ===================================================================
- *
- * Bu test sınıfı; TefasClient'ın TEFAS'tan dönen resmi JSON verilerini
- * (milisaniye veya metin tarih formatı, 6 basamaklı BigDecimal fiyatlar,
- * günlük getiri hesabı) hatasız ve güvenle ayrıştırdığını doğrular.
+ * {@link TefasClient} JSON ayrıştırma, tarih formatı ve günlük getiri birim testleri.
  */
 class TefasClientTest {
 
@@ -32,7 +28,6 @@ class TefasClientTest {
     @Test
     @DisplayName("Epoch Milisaniye Tarih Formatlı TEFAS JSON Yanıtı Ayrıştırma Testi")
     void testParseTefasResponse_EpochMillisDate() {
-        // TEFAS bazen tarihi '1726952400000' (Epoch ms) olarak döner
         String mockJson = """
                 {
                   "data": [
@@ -67,7 +62,6 @@ class TefasClientTest {
     @Test
     @DisplayName("'dd.MM.yyyy' Metin Formatlı TEFAS JSON Yanıtı Ayrıştırma Testi")
     void testParseTefasResponse_FormattedDateString() {
-        // TEFAS bazen de doğrudan '22.09.2026' gibi metin formatında döner
         String mockJson = """
                 {
                   "data": [
@@ -98,7 +92,6 @@ class TefasClientTest {
     @Test
     @DisplayName("Çok Günlü Veride Günlük Getiri Oranı (r = (P_t - P_{t-1}) / P_{t-1}) Hesaplama Testi")
     void testDailyReturnCalculation_MultipleDays() {
-        // 1. Gün: 100 TL, 2. Gün: 101.50 TL -> Getiri = +%1.50 (+0.015000)
         String mockJson = """
                 {
                   "data": [
@@ -121,9 +114,8 @@ class TefasClientTest {
         List<TefasFundDto> results = tefasClient.parseTefasResponse(mockJson, "TTE");
 
         assertEquals(2, results.size());
-        // 1. günün öncesi olmadığı için günlük getirisi null olmalı
         assertNull(results.get(0).getDailyReturn());
-        // 2. günün resmi TEFAS getirisi: (101.5 - 100) / 100 = 0.015000
+        // (101.5 - 100) / 100 = 0.015000
         assertNotNull(results.get(1).getDailyReturn());
         assertEquals(new BigDecimal("0.015000"), results.get(1).getDailyReturn());
 
@@ -135,20 +127,18 @@ class TefasClientTest {
     @Test
     @DisplayName("Boş veya Hatalı JSON Geldiğinde Sistemin Çökmemesi (Fail-Safe) Testi")
     void testEmptyAndMalformedJson_SafeHandling() {
-        // 1. Boş veri dizisi
         List<TefasFundDto> emptyData = tefasClient.parseTefasResponse("{\"data\": []}", "THF");
         assertTrue(emptyData.isEmpty());
 
-        // 2. Null veya boş string
         List<TefasFundDto> nullData = tefasClient.parseTefasResponse(null, "THF");
         assertTrue(nullData.isEmpty());
 
-        // 3. Geçersiz JSON formatı
         List<TefasFundDto> brokenJson = tefasClient.parseTefasResponse("{bozuk_json...}", "THF");
         assertTrue(brokenJson.isEmpty());
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Canlı TEFAS Birim Pay Fiyatı Çekme Testi (TTE)")
     void testLiveTefasConnection_TTE() {
         try {
@@ -168,6 +158,7 @@ class TefasClientTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Canlı TEFAS Tarihsel Fiyat Çekme Testi (fetchHistoricalPrices - TTE)")
     void testDiscoverHistoricalApi() {
         LocalDate start = LocalDate.of(2026, 8, 1);
@@ -191,24 +182,52 @@ class TefasClientTest {
     @Test
     @DisplayName("Dinamik Kurucu Şirket Çıkarımı Testi (Sıfır Hardcode / SPK Şablonu)")
     void testDeduceManagerFromTitle_Generic() {
-        // 1. Ak Portföy (BDY)
         String ak = tefasClient.deduceManagerFromTitle("AK PORTFÖY BIST 100 DIŞI ŞİRKETLER HİSSE SENEDİ (TL) FONU (HİSSE SENEDİ YOĞUN FON)");
         assertEquals("Ak Portföy Yönetimi A.Ş.", ak);
 
-        // 2. Garanti BBVA Portföy
         String garanti = tefasClient.deduceManagerFromTitle("GARANTİ BBVA PORTFÖY HİSSE SENEDİ FONU");
         assertEquals("Garanti BBVA Portföy Yönetimi A.Ş.", garanti);
 
-        // 3. İş Portföy
         String is = tefasClient.deduceManagerFromTitle("İŞ PORTFÖY BIST TEKNOLOJİ ENDEKSİ FONU");
         assertEquals("İş Portföy Yönetimi A.Ş.", is);
 
-        // 4. Kuveyt Türk Portföy
         String kuveyt = tefasClient.deduceManagerFromTitle("KUVEYT TÜRK PORTFÖY KATILIM FONU");
         assertEquals("Kuveyt Türk Portföy Yönetimi A.Ş.", kuveyt);
 
-        // 5. Bilinmeyen / Piyasaya Yeni Giren Şirket (XYZ Portföy)
         String yeni = tefasClient.deduceManagerFromTitle("XYZ PORTFÖY YENİ NESİL TEKNOLOJİ FONU");
         assertEquals("Xyz Portföy Yönetimi A.Ş.", yeni);
+    }
+
+    @Test
+    @DisplayName("Modern TEFAS periyot seçimi 3+ ay gerideki başlangıçta 6 aylık periyoda çıkmalı")
+    void testSelectModernPeriodMonths() {
+        assertEquals(3, TefasClient.selectModernPeriodMonths(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 11, 26)));
+        assertEquals(6, TefasClient.selectModernPeriodMonths(LocalDate.of(2026, 8, 1), LocalDate.of(2026, 11, 26)));
+        assertEquals(12, TefasClient.selectModernPeriodMonths(LocalDate.of(2026, 4, 1), LocalDate.of(2026, 11, 26)));
+    }
+
+    @Test
+    @DisplayName("Modern TEFAS JSON yanıtında tarih alanı varsa determineCurrentTefasDate yerine onu okumalı ve Türkçe sayıları doğru parse etmeli")
+    void testParseModernTefasResponse_UsesExplicitDateAndTurkishDecimal() {
+        String mockJson = """
+                {
+                  "resultList": [
+                    {
+                      "tarih": "25.11.2026",
+                      "sonFiyat": "1.234,567890",
+                      "gunlukGetiri": "1,25",
+                      "payAdet": "10.000,00",
+                      "portBuyukluk": "12.345.678,90"
+                    }
+                  ]
+                }
+                """;
+
+        Optional<TefasFundDto> opt = tefasClient.parseModernTefasResponse(mockJson, "TTE");
+        assertTrue(opt.isPresent());
+        assertEquals(LocalDate.of(2026, 11, 25), opt.get().getPriceDate());
+        assertEquals(0, new BigDecimal("1234.567890").compareTo(opt.get().getUnitPrice()));
+        assertEquals(0, new BigDecimal("0.012500").compareTo(opt.get().getDailyReturn()));
+        assertEquals(0, new BigDecimal("12345678.90").compareTo(opt.get().getTotalPortfolioValue()));
     }
 }

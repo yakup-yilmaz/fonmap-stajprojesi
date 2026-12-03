@@ -12,29 +12,16 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Anlık piyasa fiyat kayıtlarını yönetir.
- * Sistemdeki en yüksek veri hacmine sahip tablodur.
+ * Enstrüman anlık fiyat zaman serisi kayıtlarının veritabanı erişim katmanı.
  */
 @Repository
 public interface PriceQuoteRepository extends JpaRepository<PriceQuote, Long> {
 
-    /**
-     * Bir enstrümanın (hissenin) çekilen EN SON fiyatını döner.
-     * Calculation Engine, getiri hesaplarken hissenin anlık fiyatını bu metotla çeker.
-     */
     Optional<PriceQuote> findTopByInstrumentIdOrderByQuoteTimeDesc(Long instrumentId);
 
-    /**
-     * Borsa sembolüne (Örn: "THYAO") göre en son fiyat kaydını ilişkili Instrument ile tek seferde çeker.
-     * PageRequest.of(0, 1) verilerek LIMIT 1 optimize şekilde çalıştırılır.
-     */
     @Query("SELECT pq FROM PriceQuote pq JOIN FETCH pq.instrument WHERE pq.instrument.ticker = :ticker ORDER BY pq.quoteTime DESC")
     List<PriceQuote> findLatestByTickerWithInstrument(@Param("ticker") String ticker, Pageable pageable);
 
-    /**
-     * Bir hissenin belirli iki tarih/saat arasındaki fiyat hareketlerini getirir.
-     * Web arayüzündeki gün içi çizgi grafiklerini (örneğin 10:00 - 18:00 arası dakika dakika fiyat) besler.
-     */
     @Query("SELECT pq FROM PriceQuote pq WHERE pq.instrument.id = :instrumentId " +
            "AND pq.quoteTime BETWEEN :startTime AND :endTime ORDER BY pq.quoteTime ASC")
     List<PriceQuote> findPriceHistory(

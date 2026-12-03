@@ -3,6 +3,7 @@ package com.fonmap.infrastructure.cache;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -15,6 +16,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@Tag("integration")
 class PriceCacheServiceTest {
 
     private PriceCacheService priceCacheService;
@@ -22,11 +24,9 @@ class PriceCacheServiceTest {
     @BeforeEach
     void setUp() {
         try {
-            // Docker üzerinde 6379 portunda çalışan yerel Redis'e bağlanır
             LettuceConnectionFactory connectionFactory = new LettuceConnectionFactory("localhost", 6379);
             connectionFactory.afterPropertiesSet();
 
-            // Canlı bağlantı testi (Ping)
             connectionFactory.getConnection().ping();
 
             RedisConfig redisConfig = new RedisConfig();
@@ -44,10 +44,8 @@ class PriceCacheServiceTest {
     void shouldPutAndGetPriceFromRedisWithTtl() {
         MarketPriceDto thyao = MarketPriceDto.of("THYAO", BigDecimal.valueOf(293.50), BigDecimal.valueOf(285.50), "YAHOO");
 
-        // 1. Önbelleğe yaz
         priceCacheService.putPrice(thyao);
 
-        // 2. Önbellekten oku
         Optional<MarketPriceDto> cachedOpt = priceCacheService.getPrice("THYAO");
         assertTrue(cachedOpt.isPresent(), "Fiyat Redis'te bulunmalı");
 
@@ -57,7 +55,6 @@ class PriceCacheServiceTest {
         assertEquals(0, BigDecimal.valueOf(285.50).compareTo(cached.getPreviousClose()));
         assertEquals("YAHOO", cached.getSource());
 
-        // 3. TTL (yaşam süresi) kontrolü: 60 saniyeden küçük ve 0'dan büyük olmalı
         Long ttl = priceCacheService.getRemainingTtlSeconds("THYAO");
         assertNotNull(ttl);
         assertTrue(ttl > 0 && ttl <= 60, "TTL 60 saniye aralığında olmalı, gelen: " + ttl);
@@ -75,7 +72,6 @@ class PriceCacheServiceTest {
 
         Long ttl = priceCacheService.getRemainingTtlSeconds("REPO");
         assertNotNull(ttl);
-        // 24 saat (86400 sn) - 1 saaten (3600 sn) büyük olmalı
         assertTrue(ttl > 3600, "Repo faizinin TTL'i uzun (24 saat) olmalı, gelen: " + ttl);
 
         System.out.printf(">>> Redis Repo Faizi Testi Başarılı: Oran: %s | Kalan TTL: %d sn%n",
@@ -89,10 +85,8 @@ class PriceCacheServiceTest {
         MarketPriceDto asels = MarketPriceDto.of("ASELS", BigDecimal.valueOf(378.00), BigDecimal.valueOf(372.75), "YAHOO");
         MarketPriceDto bimas = MarketPriceDto.of("BIMAS", BigDecimal.valueOf(433.00), BigDecimal.valueOf(430.00), "YAHOO");
 
-        // Toplu yazma
         priceCacheService.putPrices(List.of(thyao, asels, bimas));
 
-        // Toplu okuma (multiGet)
         Map<String, MarketPriceDto> prices = priceCacheService.getPrices(List.of("THYAO", "ASELS", "BIMAS"));
 
         assertNotNull(prices);
@@ -112,7 +106,6 @@ class PriceCacheServiceTest {
 
         assertTrue(priceCacheService.hasPrice("TEMP_STOCK"));
 
-        // Sil
         priceCacheService.evictPrice("TEMP_STOCK");
 
         assertFalse(priceCacheService.hasPrice("TEMP_STOCK"));

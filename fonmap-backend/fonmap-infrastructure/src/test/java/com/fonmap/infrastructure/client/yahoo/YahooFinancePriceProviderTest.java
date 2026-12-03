@@ -5,6 +5,7 @@ import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.exception.PriceProviderException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -27,6 +28,7 @@ class YahooFinancePriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Yahoo Finance canlı API'sinden THYAO fiyatı başarıyla çekilmeli")
     void shouldFetchLiveThyaoPrice() {
         MarketPriceDto dto = priceProvider.getPrice("THYAO");
@@ -47,6 +49,7 @@ class YahooFinancePriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Yahoo Finance canlı API'sinden Dolar (USDTRY) kuru başarıyla çekilmeli")
     void shouldFetchLiveUsdTryRate() {
         MarketPriceDto dto = priceProvider.getPrice("USDTRY");
@@ -59,6 +62,7 @@ class YahooFinancePriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Toplu fiyat çekme (getPrices) birden fazla hisseyi eşzamanlı getirmeli")
     void shouldFetchMultiplePricesConcurrently() {
         List<String> symbols = List.of("THYAO", "ASELS", "BIMAS");

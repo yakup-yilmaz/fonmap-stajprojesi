@@ -13,44 +13,40 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * DailyHoldingDriftRepository — Günlük Kalibre Edilmiş Ağırlık Kayması Repository'si
- * ===================================================================================
+ * Günlük kalibre edilmiş portföy ağırlık kayması kayıtlarının veritabanı erişim katmanı.
  */
 @Repository
 public interface DailyHoldingDriftRepository extends JpaRepository<DailyHoldingDrift, Long> {
 
-    /**
-     * Snapshot ve tarihe göre kalibre edilmiş holding ağırlıklarını Holding ve Instrument ile birlikte tek sorguda çeker.
-     */
     @Query("SELECT d FROM DailyHoldingDrift d JOIN FETCH d.holding h JOIN FETCH h.instrument WHERE d.snapshot.id = :snapshotId AND d.driftDate = :driftDate")
     List<DailyHoldingDrift> findBySnapshotIdAndDriftDateWithHolding(
             @Param("snapshotId") UUID snapshotId,
             @Param("driftDate") LocalDate driftDate
     );
 
-    /**
-     * Fon ID ve tarihe göre kayıtlı kalibre edilmiş ağırlıkları getirir.
-     */
     @Query("SELECT d FROM DailyHoldingDrift d WHERE d.fund.id = :fundId AND d.driftDate = :driftDate")
     List<DailyHoldingDrift> findByFundIdAndDriftDate(
             @Param("fundId") UUID fundId,
             @Param("driftDate") LocalDate driftDate
     );
 
-    /**
-     * Belirli bir snapshot ve tarih için kalibrasyonun daha önce kaydedilip kaydedilmediğini sorgular.
-     */
     boolean existsBySnapshotIdAndDriftDate(UUID snapshotId, LocalDate driftDate);
 
-    /**
-     * Belirli bir fon ve tarih için kalibrasyonun bulunup bulunmadığını sorgular.
-     */
     boolean existsByFundIdAndDriftDate(UUID fundId, LocalDate driftDate);
 
-    /**
-     * Yeniden kalibrasyon yapıldığında eski kaydı temizler.
-     */
-    @Modifying
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Transactional
-    void deleteBySnapshotIdAndDriftDate(UUID snapshotId, LocalDate driftDate);
+    @Query("DELETE FROM DailyHoldingDrift d WHERE d.snapshot.id = :snapshotId AND d.driftDate = :driftDate")
+    void deleteBySnapshotIdAndDriftDate(
+            @Param("snapshotId") UUID snapshotId,
+            @Param("driftDate") LocalDate driftDate
+    );
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("DELETE FROM DailyHoldingDrift d WHERE d.snapshot.id = :snapshotId")
+    void deleteBySnapshotId(@Param("snapshotId") UUID snapshotId);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("DELETE FROM DailyHoldingDrift d WHERE d.fund.id = :fundId")
+    void deleteByFundId(@Param("fundId") UUID fundId);
 }

@@ -4,79 +4,50 @@ import com.fonmap.application.service.backtest.dto.BacktestReportDto;
 import com.fonmap.application.service.backtest.dto.BatchBacktestResultDto;
 import com.fonmap.application.service.drift.WeightDriftService;
 import com.fonmap.application.service.drift.dto.DriftedHoldingDto;
-import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.domain.entity.Fund;
 import com.fonmap.domain.entity.FundSnapshot;
 import com.fonmap.domain.entity.Holding;
+import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.infrastructure.client.HistoricalPriceProvider;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.tefas.TefasClient;
 import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
+import com.fonmap.infrastructure.config.PolicyRateProperties;
 import com.fonmap.infrastructure.repository.FundRepository;
 import com.fonmap.infrastructure.repository.FundSnapshotRepository;
 import com.fonmap.infrastructure.repository.HoldingRepository;
+import com.fonmap.infrastructure.service.InstrumentClassificationService;
 import com.fonmap.infrastructure.service.PriceService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
-import java.util.stream.Collectors;
 
 /**
- * ============================================================================
- * FONMAP — Çekirdek Backtest ve Ekonometrik Doğrulama Motoru (Faz 3)
- * ============================================================================
- * 
- * Kılavuz Referansı: Bölüm 8.4 (BacktestReportDto) ve Bölüm 10.4
- * 
- * FİNANSAL ARKA PLAN VE MATEMATİKSEL İLKELER:
- * 1. Deterministik Veri Akışı (B1 / B10 Çözümü):
- * Backtest simülasyonu çalışırken asla canlı fiyatlara bakılmaz.
- * Tüm varlıkların geçmiş borsa kapanış serileri (HistoricalPriceProvider)
- * üzerinden temin edilir.
- * 
- * 2. Günlük Ağırlık Kayması (Weight Drift) ve Teleskopik Model (B2 Çözümü):
- * Portföy yöneticisi her gün alım-satım yapmaz. Fiyatı artan hissenin
- * portföydeki payı büyür,
- * fiyatı düşenin küçülür. Her günün getirisi, bir önceki günün kapanışında
- * güncellenen
- * dinamik ağırlıklar (w_i(t)) ile hesaplanır:
- * w_i(t) = [ w_i(t-1) * (1 + r_i(t)) ] / Σ [ w_j(t-1) * (1 + r_j(t)) ]
- * 
- * 3. Katı Point-in-Time Kuralı ve Dinamik Geçiş (B3 / B6 Çözümü):
- * Her test günü (t) saat 10:00 seans açılışında geçerli olan portföy aranırken:
- * snapshotDate < testDate kuralı işletilir.
- * 30 Eylül seansında 31 Ağustos portföyü yürürlüktedir; 1 Ekim sabahı otomatik
- * olarak
- * 30 Eylül portföyüne geçilir ve Ağustos'tan biriken ağırlık kayması taze PDF
- * verileriyle sıfırlanır.
- * 
- * 4. Takvim Günü Gider Kesintisi (B5 Çözümü):
- * Hafta sonu ve tatil sonrası seanslarda (Pazartesi vb.) TEFAS 3 günlük getiri
- * ve gider yansıtır.
- * Model gideri takvim günü (Δt / 365) ile orantılı düşülür.
- * 
- * 5. Kümülatif Getiri Eğrisi (B11 Çözümü):
- * Her gün için modelin ve TEFAS'ın kümülatif getiri eğrileri (Equity Curve)
- * hesaplanır.
+ * Point-in-time (look-ahead bias'sız) geriye dönük fon tahmin simülasyonu ve ekonometrik doğrulama servisi.
+ * Zincir bütünlüğü denetimi (gap/smart clamp), günlük ağırlık kayması yayılımı, kategori bazlı
+ * tolerans eşikleri ve MAE/RMSE/kayan pencere istatistiklerini hesaplar.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class BacktestService {
 
-    public static final int MIN_REQUIRED_DAYS = 30; // Güvenilir ekonometrik karne için asgari 30 gün
-    private static final BigDecimal DEFAULT_REPO_ANNUAL_RATE = new BigDecimal("0.5000"); // Yıllık %50 varsayılan repo
-                                                                                         // faizi
+    public static final int MIN_REQUIRED_DAYS = 30;
     private static final int FINAL_SCALE = 6;
+    private static final int MSE_SCALE = 16;
+    private static final BigDecimal MIN_SAFE_NAV_RATIO = new BigDecimal("0.05");
+    private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
 
     private final FundRepository fundRepository;
     private final FundSnapshotRepository fundSnapshotRepository;
@@ -91,80 +62,78 @@ public class BacktestService {
     @Autowired(required = false)
     private BacktestCacheService backtestCacheService;
 
-    /**
-     * Fon için son 60 takvim gününü kapsayan geriye dönük doğruluk simülasyonunu
-     * çalıştırır.
-     * 
-     * @param fundCode Fon borsa kodu (Örn: "THF", "TTE")
-     * @return 60 günlük analitik karne
-     */
-    @Transactional
+    @Autowired(required = false)
+    private InstrumentClassificationService classificationService = new InstrumentClassificationService();
+
+    @Autowired(required = false)
+    private PolicyRateProperties policyRateProperties = new PolicyRateProperties();
+
+    @Autowired(required = false)
+    private Clock clock = Clock.system(ISTANBUL_ZONE);
+
+    private InstrumentClassificationService classifier() {
+        return classificationService != null ? classificationService : new InstrumentClassificationService();
+    }
+
+    private BigDecimal effectivePolicyRate() {
+        return policyRateProperties != null
+                ? policyRateProperties.getEffectivePolicyRate()
+                : PolicyRateProperties.DEFAULT_POLICY_RATE;
+    }
+
+    private Clock effectiveClock() {
+        return clock != null ? clock : Clock.system(ISTANBUL_ZONE);
+    }
+
     public BacktestReportDto runLast60DaysBacktest(String fundCode) {
-        LocalDate endDate = LocalDate.now();
+        LocalDate endDate = LocalDate.now(effectiveClock());
         LocalDate startDate = endDate.minusDays(60);
         return runBacktest(fundCode, startDate, endDate, null);
     }
 
-    /**
-     * Belirli iki tarih arasındaki tüm iş günleri için geriye dönük simülasyon
-     * çalıştırır.
-     * 
-     * @param fundCode  Fon kodu (Örn: "THF", "TTE")
-     * @param startDate Başlangıç tarihi
-     * @param endDate   Bitiş tarihi
-     * @return Kapsamlı simülasyon karnesi
-     */
-    @Transactional
     public BacktestReportDto runBacktest(String fundCode, LocalDate startDate, LocalDate endDate) {
         return runBacktest(fundCode, startDate, endDate, null);
     }
 
     /**
-     * Önbellek destekli geriye dönük simülasyon sonucu döner.
-     * forceRefresh false ise önce L1 RAM / L2 Redis önbelleği sorgulanır (0-2 ms).
-     * forceRefresh true ise (örn. Admin panelinden tetiklendiğinde) matematiksel
-     * simülasyon
-     * baştan koşturulur ve önbellek tazelenir.
+     * Önbellekte geçerli backtest karnesi varsa döner; yoksa simülasyonu çalıştırıp önbelleğe yazar.
      */
-    @Transactional
-    public BacktestReportDto getOrRunBacktest(String fundCode, LocalDate startDate, LocalDate endDate,
-            boolean forceRefresh) {
+    public BacktestReportDto getOrRunBacktest(
+            String fundCode, LocalDate startDate, LocalDate endDate, boolean forceRefresh) {
+        if (fundCode == null || fundCode.isBlank()) {
+            throw new IllegalArgumentException("Fon kodu boş olamaz.");
+        }
+        String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
+        fundRepository.findByCode(normalizedCode)
+                .orElseThrow(() -> new IllegalArgumentException("Sistemde '" + normalizedCode + "' kodlu aktif fon bulunamadı!"));
+
         if (!forceRefresh && backtestCacheService != null) {
-            Optional<BacktestReportDto> cached = backtestCacheService.get(fundCode, startDate, endDate);
+            Optional<BacktestReportDto> cached = backtestCacheService.get(normalizedCode, startDate, endDate);
             if (cached.isPresent()) {
-                log.info("[BacktestService] Fon '{}' için backtest karnesi önbellekten getirildi (0 ms gecikme).",
-                        fundCode);
+                log.info("[BacktestService] Fon '{}' için backtest karnesi önbellekten getirildi.", normalizedCode);
                 return cached.get();
             }
         }
 
-        BacktestReportDto report = runBacktest(fundCode, startDate, endDate);
-        if (backtestCacheService != null && report != null && report.getDailyRecords() != null && !report.getDailyRecords().isEmpty()) {
-            backtestCacheService.put(fundCode, startDate, endDate, report);
+        BacktestReportDto report = runBacktest(normalizedCode, startDate, endDate);
+        if (backtestCacheService != null && report != null
+                && report.getDailyRecords() != null && !report.getDailyRecords().isEmpty()) {
+            backtestCacheService.put(normalizedCode, startDate, endDate, report);
         }
         return report;
     }
 
-    @Transactional
     public BacktestReportDto getOrRunBacktest(String fundCode, LocalDate startDate, LocalDate endDate) {
         return getOrRunBacktest(fundCode, startDate, endDate, false);
     }
 
     /**
-     * Sistemdeki tüm aktif fonlar için sırayla geriye dönük testi koşturur.
-     * İlk fon ortak hisselerin kapanışlarını Yahoo'dan çekip Redis'e attığı için,
-     * sonraki fonlar paylaşımlı L1 RAM / L2 Redis önbelleğinden 0 ms'de beslenir.
-     * Tek bir fonun hata alması diğer fonların simülasyonunu durdurmaz.
-     *
-     * @param forceRefresh Önbellek baypas edilip tüm modeller sıfırdan mı
-     *                     hesaplansın?
-     * @return Konsolide toplu icra özeti
+     * Tüm aktif fonlar için toplu backtest simülasyonunu yürütür ve konsolide başarı özetini döner.
      */
-    @Transactional
     public BatchBacktestResultDto runAllBacktests(boolean forceRefresh) {
         long start = System.currentTimeMillis();
         List<Fund> activeFunds = fundRepository.findAllActiveFundsOrdered();
-        log.info("[BacktestService] Toplu backtest başlatılıyor: Toplam {} aktif fon.", activeFunds.size());
+        log.info("[BacktestService] Toplu backtest başlatılıyor: {} aktif fon.", activeFunds.size());
 
         List<BatchBacktestResultDto.FundBacktestSummary> summaries = new ArrayList<>();
         int successCount = 0;
@@ -189,11 +158,12 @@ public class BacktestService {
                         .totalDaysTested(report != null ? report.getTotalDaysTested() : 0)
                         .meanAbsoluteError(report != null ? report.getMeanAbsoluteError() : null)
                         .successRate(report != null ? report.getSuccessRate() : null)
-                        .chainStatus(report != null && report.getChainStatus() != null ? report.getChainStatus().name()
+                        .chainStatus(report != null && report.getChainStatus() != null
+                                ? report.getChainStatus().name()
                                 : null)
                         .build());
             } catch (Exception e) {
-                log.error("[BacktestService] Fon '{}' toplu backtest icrasında hata aldı: {}", code, e.getMessage(), e);
+                log.error("[BacktestService] Fon '{}' toplu backtest hatası: {}", code, e.getMessage(), e);
                 failedCount++;
                 summaries.add(BatchBacktestResultDto.FundBacktestSummary.builder()
                         .fundCode(code)
@@ -206,9 +176,6 @@ public class BacktestService {
         }
 
         long elapsed = System.currentTimeMillis() - start;
-        log.info("[BacktestService] Toplu backtest tamamlandı: Toplam={}, Başarılı={}, Hatalı={}, Süre={}ms",
-                activeFunds.size(), successCount, failedCount, elapsed);
-
         return BatchBacktestResultDto.builder()
                 .totalFunds(activeFunds.size())
                 .successfulFunds(successCount)
@@ -218,41 +185,30 @@ public class BacktestService {
                 .build();
     }
 
-    @Transactional
     public BatchBacktestResultDto runAllBacktests() {
         return runAllBacktests(true);
     }
 
     /**
-     * Geçmiş simülasyonu çalıştırır. Dışarıdan tarih bazlı hisse fiyat haritası
-     * verilebilir
-     * (Birim testler ve kontrollü geriye dönük veri akışı için).
-     * 
-     * @param fundCode                Fon kodu
-     * @param startDate               Başlangıç tarihi
-     * @param endDate                 Bitiş tarihi
-     * @param historicalPriceOverride Tarih -> (Ticker -> MarketPriceDto) opsiyonel
-     *                                haritası
-     * @return Tam karne
+     * Belirtilen tarih aralığı için point-in-time snapshot geçişleri, kümülatif getiri eğrisi ve
+     * MAE/RMSE metrikleriyle tam backtest karnesi üretir.
      */
-    @Transactional
     public BacktestReportDto runBacktest(
             String fundCode,
             LocalDate startDate,
             LocalDate endDate,
             Map<LocalDate, Map<String, MarketPriceDto>> historicalPriceOverride) {
 
-        String normalizedCode = fundCode.trim().toUpperCase();
+        if (fundCode == null || fundCode.isBlank()) {
+            throw new IllegalArgumentException("Fon kodu boş olamaz.");
+        }
+        String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
         log.info("[BacktestService] Geriye dönük test başlatılıyor: Fon='{}', Tarih=[{} - {}]",
                 normalizedCode, startDate, endDate);
 
-        // 1. Fon Bilgilerini Doğrula
         Fund fund = fundRepository.findByCode(normalizedCode)
-                .orElseThrow(
-                        () -> new IllegalArgumentException("Sistemde '" + normalizedCode + "' kodlu fon bulunamadı!"));
+                .orElseThrow(() -> new IllegalArgumentException("Sistemde '" + normalizedCode + "' kodlu fon bulunamadı!"));
 
-        // 1.5. Snapshot Kapsamı ve Akıllı Tarih Çözümlemesi (Smart Date Resolution &
-        // Lookahead Bias Shield)
         List<FundSnapshot> allSnapshots = fundSnapshotRepository.findAllByFundCodeOrderByDateDesc(normalizedCode);
         if (allSnapshots == null || allSnapshots.isEmpty()) {
             allSnapshots = fundSnapshotRepository.findLatestByFundCode(normalizedCode, PageRequest.of(0, 1));
@@ -268,10 +224,11 @@ public class BacktestService {
         String integrityWarningMessage = null;
         LocalDate safeSimulationEndDate = null;
 
+        LocalDate today = LocalDate.now(effectiveClock());
+
         if (allSnapshots != null && !allSnapshots.isEmpty()) {
             availableSnapshotCount = allSnapshots.size();
 
-            // Raporları tarihe göre sırala (eskiden yeniye)
             List<FundSnapshot> sortedSnaps = new ArrayList<>(allSnapshots);
             sortedSnaps.sort(Comparator.comparing(FundSnapshot::getSnapshotDate));
 
@@ -286,7 +243,6 @@ public class BacktestService {
                 latestSnapshotDate = latest.getSnapshotDate();
             }
 
-            // A) Ara Dönem Boşluk Denetimi (Intermediate Gap Check)
             for (int i = 0; i < sortedSnaps.size() - 1; i++) {
                 LocalDate d1 = sortedSnaps.get(i).getSnapshotDate();
                 LocalDate d2 = sortedSnaps.get(i + 1).getSnapshotDate();
@@ -303,17 +259,10 @@ public class BacktestService {
                 }
             }
 
-            // B) En Güncel Rapor Denetimi ve Akıllı Sınırlandırma (Smart Clamp Guardrail)
             if (latestSnapshotDate != null) {
-                LocalDate today = LocalDate.now();
                 long daysSinceLatest = ChronoUnit.DAYS.between(latestSnapshotDate, today);
-
-                // Bir portföy raporu, takip eden ayın sonuna kadar geçerlidir (örn: 31 Ağustos
-                // -> 30 Eylül)
                 safeSimulationEndDate = latestSnapshotDate.plusMonths(1);
 
-                // Eğer son raporun üzerinden 35 günden fazla geçmişse ve bugün
-                // safeSimulationEndDate'i geçmişse
                 if (daysSinceLatest > 35 && today.isAfter(safeSimulationEndDate)) {
                     if (chainStatus == BacktestReportDto.ChainIntegrityStatus.VALID) {
                         chainStatus = BacktestReportDto.ChainIntegrityStatus.MISSING_LATEST_SNAPSHOT;
@@ -328,17 +277,10 @@ public class BacktestService {
             }
         }
 
-        LocalDate targetEnd = endDate != null ? endDate : LocalDate.now();
+        LocalDate targetEnd = endDate != null ? endDate : today;
         LocalDate effectiveEnd = targetEnd;
 
-        // Smart Clamp: Eğer en son rapor eski kalmışsa, simülasyonu körü körüne bugüne
-        // kadar uzatmak yerine
-        // eldeki son raporun temsil ettiği güvenli sınırda (safeSimulationEndDate)
-        // durdurur!
         if (requiresNewerSnapshot && safeSimulationEndDate != null && effectiveEnd.isAfter(safeSimulationEndDate)) {
-            log.info(
-                    "[BacktestService] Fon '{}': Son rapor ({}) üzerinden 35 günden fazla geçtiğinden simülasyon {} tarihinde sınırlandırıldı (Smart Clamp Guardrail).",
-                    normalizedCode, latestSnapshotDate, safeSimulationEndDate);
             effectiveEnd = safeSimulationEndDate;
         }
 
@@ -346,43 +288,37 @@ public class BacktestService {
                 : (minTestableDate != null ? minTestableDate : effectiveEnd.minusDays(60));
         LocalDate effectiveStart = requestedStart;
         if (minTestableDate != null && effectiveStart.isBefore(minTestableDate)) {
-            log.info(
-                    "[BacktestService] Fon '{}': Talep edilen başlangıç ({}) en eski snapshot ({}) öncesinde olduğundan {} tarihine çekildi (Look-Ahead Bias Kalkanı).",
-                    normalizedCode, requestedStart, earliestSnapshotDate, minTestableDate);
             effectiveStart = minTestableDate;
         }
 
         if (effectiveStart.isAfter(effectiveEnd)) {
-            log.warn("[BacktestService] Fon '{}': Başlangıç tarihi ({}) bitiş tarihinden ({}) sonra!", normalizedCode,
-                    effectiveStart, effectiveEnd);
-            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, integrityWarningMessage,
-                    safeSimulationEndDate);
+            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, requiresNewerSnapshot,
+                    integrityWarningMessage, safeSimulationEndDate, availableSnapshotCount, minTestableDate,
+                    "Belirtilen tarih aralığı geçerli simülasyon sınırları dışında.");
         }
 
-        // 2. TEFAS'tan Tarihsel Fon Kapanışlarını Çek
-        List<TefasFundDto> rawTefas = tefasClient.fetchHistoricalPrices(normalizedCode, effectiveStart, effectiveEnd);
+        LocalDate tefasQueryStart = effectiveStart.minusDays(15);
+        List<TefasFundDto> rawTefas = tefasClient.fetchHistoricalPrices(normalizedCode, tefasQueryStart, effectiveEnd);
         if (rawTefas == null || rawTefas.size() < 2) {
             log.warn("[BacktestService] TEFAS'tan en az 2 günlük veri alınamadı: Fon='{}'", normalizedCode);
-            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, integrityWarningMessage,
-                    safeSimulationEndDate);
+            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, requiresNewerSnapshot,
+                    integrityWarningMessage, safeSimulationEndDate, availableSnapshotCount, minTestableDate,
+                    "Belirtilen tarih aralığında TEFAS resmi kapanış verisi bulunamadı.");
         }
 
-        // Tarihe göre sırala (Eskiden yeniye)
         List<TefasFundDto> tefasHistory = new ArrayList<>(rawTefas);
         tefasHistory.sort(Comparator.comparing(TefasFundDto::getPriceDate));
 
         LocalDate minTestDate = tefasHistory.get(0).getPriceDate();
         LocalDate maxTestDate = tefasHistory.get(tefasHistory.size() - 1).getPriceDate();
 
-        // 3. Tarihsel Hisse Kapanış Serilerini Önceden Toplu Çek (Batch Performance
-        // Optimization)
+        Map<UUID, List<Holding>> holdingsBySnapshotId = new HashMap<>();
         Map<String, Map<LocalDate, BigDecimal>> tickerHistoryCache = null;
         if (historicalPriceOverride == null && historicalPriceProvider != null) {
-            tickerHistoryCache = prefetchHistoricalCloses(normalizedCode, minTestDate, maxTestDate);
+            tickerHistoryCache = prefetchHistoricalCloses(
+                    allSnapshots, holdingsBySnapshotId, minTestDate, maxTestDate);
         }
 
-        // 4. Günlük Getirileri, Ağırlık Kaymasını ve Model Tahminlerini Sırayla Simüle
-        // Et
         List<BacktestReportDto.DailyBacktestRecord> dailyRecords = new ArrayList<>();
         List<String> transitionLogs = new ArrayList<>();
         BigDecimal sumAbsoluteErrors = BigDecimal.ZERO;
@@ -399,7 +335,6 @@ public class BacktestService {
 
         ToleranceConfig toleranceConfig = null;
 
-        // Portföy Simülasyon Durum Değişkenleri
         UUID activeSnapshotId = null;
         Map<UUID, BigDecimal> currentDriftedWeights = new HashMap<>();
         BigDecimal cumulativeEstimated = BigDecimal.ONE;
@@ -411,6 +346,10 @@ public class BacktestService {
             LocalDate previousDate = previousTefas.getPriceDate();
             LocalDate testDate = currentTefas.getPriceDate();
 
+            if (testDate == null || testDate.isBefore(effectiveStart)) {
+                continue;
+            }
+
             BigDecimal pPrev = previousTefas.getUnitPrice();
             BigDecimal pCurr = currentTefas.getUnitPrice();
 
@@ -418,97 +357,58 @@ public class BacktestService {
                 continue;
             }
 
-            // Resmi TEFAS Getirisi: (P_t / P_t-1) - 1
             BigDecimal actualReturn = pCurr.subtract(pPrev)
                     .divide(pPrev, FINAL_SCALE, RoundingMode.HALF_UP);
 
-            // 5. "Point-in-Time" İlkesi: Test tarihinde yürürlükte olan en güncel
-            // snapshot'ı bul
-            // Katı Kural (Mod A): testDate seansı başlarken dünden kalan portföy (<
-            // testDate) aranır.
-            List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCodeAndDateBefore(
-                    normalizedCode, testDate, PageRequest.of(0, 1));
-
-            if (snapshots.isEmpty()) {
-                // Geriye dönük uyumluluk ve tek snapshot durumu için <= kontrolü
-                snapshots = fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(
-                        normalizedCode, testDate, PageRequest.of(0, 1));
-            }
-
-            if (snapshots.isEmpty()) {
-                log.warn(
-                        "[BacktestService] Test günü {} için fon snapshot'ı bulunamadı (Look-ahead bias önlendi), gün atlandı.",
-                        testDate);
+            FundSnapshot activeSnapshot = resolvePointInTimeSnapshot(allSnapshots, normalizedCode, testDate);
+            if (activeSnapshot == null) {
+                log.debug("[BacktestService] Test günü {} için < testDate snapshot yok, atlandı.", testDate);
                 continue;
             }
 
-            FundSnapshot activeSnapshot = snapshots.get(0);
-            List<Holding> holdings = holdingRepository.findBySnapshotIdWithInstrument(activeSnapshot.getId());
-            if (holdings.isEmpty()) {
+            List<Holding> holdings = holdingsBySnapshotId.computeIfAbsent(
+                    activeSnapshot.getId(),
+                    id -> holdingRepository.findBySnapshotIdWithInstrument(id));
+            if (holdings == null || holdings.isEmpty()) {
                 continue;
             }
 
-            // Snapshot Değişimi veya İlk Gün: Ağırlık kaymasını yeni snapshot'ın beyan
-            // edilen ağırlıklarına sıfırla
             boolean snapshotChanged = !Objects.equals(activeSnapshotId, activeSnapshot.getId());
             if (snapshotChanged) {
                 activeSnapshotId = activeSnapshot.getId();
-                currentDriftedWeights.clear();
-                for (Holding h : holdings) {
-                    BigDecimal initialW = h.getWeightRatio() != null ? h.getWeightRatio() : BigDecimal.ZERO;
-                    currentDriftedWeights.put(h.getId(), initialW);
-                }
+                initializeSnapshotWeights(activeSnapshot, holdings, previousDate, tickerHistoryCache, currentDriftedWeights);
                 String transitionLog = String.format(
-                        "🔄 %s: '%s' tarihli yeni portföy raporu devreye girdi. Ağırlık kayması sıfırlandı, %d varlığın resmi portföy ağırlıklarına geçildi.",
+                        "%s: '%s' tarihli portföy raporu devreye girdi (%d varlık).",
                         testDate, activeSnapshot.getSnapshotDate(), holdings.size());
                 transitionLogs.add(transitionLog);
                 log.info("[BacktestService] {}", transitionLog);
             }
 
-            // Fon tolerans kuralını ilk geçerli snapshot'ta belirle
             if (toleranceConfig == null) {
                 toleranceConfig = determineTolerance(fund, holdings);
             }
 
-            // 6. O Gün İçin Piyasa Fiyatlarını Belirle
-            Map<String, MarketPriceDto> dayPriceMap = null;
+            Map<String, MarketPriceDto> dayPriceMap;
             if (historicalPriceOverride != null && historicalPriceOverride.containsKey(testDate)) {
                 dayPriceMap = historicalPriceOverride.get(testDate);
             } else if (tickerHistoryCache != null && !tickerHistoryCache.isEmpty()) {
-                List<String> tickers = holdings.stream()
-                        .map(h -> h.getInstrument() != null ? h.getInstrument().getTicker() : null)
-                        .filter(Objects::nonNull)
-                        .distinct()
-                        .collect(Collectors.toList());
-                dayPriceMap = resolveHistoricalPricesForDay(tickers, testDate, previousDate, tickerHistoryCache);
+                dayPriceMap = resolveHistoricalPricesForDay(holdings, testDate, previousDate, tickerHistoryCache);
             } else {
-                List<String> tickers = holdings.stream()
-                        .map(h -> h.getInstrument() != null ? h.getInstrument().getTicker() : null)
-                        .filter(Objects::nonNull)
-                        .distinct()
-                        .collect(Collectors.toList());
-                dayPriceMap = priceService.getPrices(tickers);
+                dayPriceMap = Collections.emptyMap();
             }
 
-            // 7. Tahmini Getiriyi ve Ertesi Günün Ağırlık Kaymasını Hesapla
             SimulatedEstimate estimate = calculateDailyEstimateAndApplyDrift(
                     fund, holdings, dayPriceMap, currentDriftedWeights, previousDate, testDate);
 
-            // 8. Sapma ve Hata Metriklerini Hesapla
             BigDecimal estimatedReturn = estimate.netReturn;
             BigDecimal errorDiff = estimatedReturn.subtract(actualReturn).setScale(FINAL_SCALE, RoundingMode.HALF_UP);
             BigDecimal absoluteError = errorDiff.abs();
 
-            boolean directionMatched = (estimatedReturn.compareTo(BigDecimal.ZERO) >= 0
-                    && actualReturn.compareTo(BigDecimal.ZERO) >= 0)
-                    || (estimatedReturn.compareTo(BigDecimal.ZERO) <= 0
-                            && actualReturn.compareTo(BigDecimal.ZERO) <= 0);
-
+            boolean directionMatched = estimatedReturn.signum() == actualReturn.signum();
             if (directionMatched) {
                 directionalMatchCount++;
             }
 
-            // Kademeli Tolerans Değerlendirmesi
             String toleranceStatus;
             if (absoluteError.compareTo(toleranceConfig.getStrictThreshold()) <= 0) {
                 perfectDaysCount++;
@@ -534,16 +434,16 @@ public class BacktestService {
                 minErrorDate = testDate;
             }
 
-            // 9. Kümülatif Getiri Eğrisi Güncelleme (Equity Curve)
-            cumulativeEstimated = cumulativeEstimated.multiply(BigDecimal.ONE.add(estimatedReturn));
-            cumulativeActual = cumulativeActual.multiply(BigDecimal.ONE.add(actualReturn));
+            // Birikimli getiri çarpımı: Π(1 + R_t) - 1
+            cumulativeEstimated = cumulativeEstimated.multiply(BigDecimal.ONE.add(estimatedReturn))
+                    .setScale(12, RoundingMode.HALF_UP);
+            cumulativeActual = cumulativeActual.multiply(BigDecimal.ONE.add(actualReturn))
+                    .setScale(12, RoundingMode.HALF_UP);
 
-            // Modelin o gün için hesapladığı tahmini birim pay fiyatı: P_t-1 * (1 +
-            // estimatedReturn)
             BigDecimal estimatedTefasPrice = pPrev.multiply(BigDecimal.ONE.add(estimatedReturn))
                     .setScale(6, RoundingMode.HALF_UP);
 
-            BacktestReportDto.DailyBacktestRecord record = BacktestReportDto.DailyBacktestRecord.builder()
+            dailyRecords.add(BacktestReportDto.DailyBacktestRecord.builder()
                     .date(testDate)
                     .snapshotDateUsed(activeSnapshot.getSnapshotDate())
                     .previousTefasPrice(pPrev)
@@ -561,17 +461,17 @@ public class BacktestService {
                     .cumulativeActualReturn(
                             cumulativeActual.subtract(BigDecimal.ONE).setScale(FINAL_SCALE, RoundingMode.HALF_UP))
                     .snapshotTransitionDay(snapshotChanged)
-                    .transitionRemark(
-                            snapshotChanged ? String.format("Yeni Rapor (%s) Devreye Alındı - Drift Sıfırlandı",
-                                    activeSnapshot.getSnapshotDate()) : null)
-                    .build();
-
-            dailyRecords.add(record);
+                    .transitionRemark(snapshotChanged
+                            ? String.format("Yeni Rapor (%s) Devreye Alındı - Drift Sıfırlandı",
+                                    activeSnapshot.getSnapshotDate())
+                            : null)
+                    .build());
         }
 
         if (dailyRecords.isEmpty()) {
-            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, integrityWarningMessage,
-                    safeSimulationEndDate);
+            return buildEmptyReport(fund, effectiveStart, effectiveEnd, chainStatus, requiresNewerSnapshot,
+                    integrityWarningMessage, safeSimulationEndDate, availableSnapshotCount, minTestableDate,
+                    "Belirtilen tarih aralığında eşleşen portföy snapshot ve TEFAS verisi bulunamadı.");
         }
 
         if (toleranceConfig == null) {
@@ -581,50 +481,32 @@ public class BacktestService {
         int totalDays = dailyRecords.size();
         BigDecimal totalDaysBd = BigDecimal.valueOf(totalDays);
 
-        // MAE = Σ |e_i| / N
+        // MAE = (1/N) * Σ|e_i|, RMSE = sqrt((1/N) * Σe_i^2)
         BigDecimal mae = sumAbsoluteErrors.divide(totalDaysBd, FINAL_SCALE, RoundingMode.HALF_UP);
-
-        // RMSE = sqrt( Σ e_i^2 / N )
-        BigDecimal meanSquaredError = sumSquaredErrors.divide(totalDaysBd, 10, RoundingMode.HALF_UP);
-        BigDecimal rmse = BigDecimal.valueOf(Math.sqrt(meanSquaredError.doubleValue()))
+        BigDecimal meanSquaredError = sumSquaredErrors.divide(totalDaysBd, MSE_SCALE, RoundingMode.HALF_UP);
+        BigDecimal rmse = meanSquaredError.sqrt(new MathContext(12, RoundingMode.HALF_UP))
                 .setScale(FINAL_SCALE, RoundingMode.HALF_UP);
 
-        // Yönsel Doğruluk = Eşleşen Gün / Toplam Gün
         BigDecimal directionalAccuracy = BigDecimal.valueOf(directionalMatchCount)
                 .divide(totalDaysBd, 4, RoundingMode.HALF_UP);
-
-        // Genel Model Başarı Oranı = (Kusursuz + Tolerans İçi) / Toplam Gün
         BigDecimal overallSuccessRate = BigDecimal.valueOf(perfectDaysCount + acceptableDaysCount)
                 .divide(totalDaysBd, 4, RoundingMode.HALF_UP);
-
-        // Kusursuz Başarı Oranı = Kusursuz Gün Sayısı / Toplam Gün
         BigDecimal strictSuccessRate = BigDecimal.valueOf(perfectDaysCount)
                 .divide(totalDaysBd, 4, RoundingMode.HALF_UP);
 
-        log.info(
-                "[BacktestService] Test tamamlandı: Fon='{}', Test Günü={}, MAE=%{}, RMSE=%{}, Yönsel Başarı=%{}, Genel Başarı=%{} ({})",
-                normalizedCode, totalDays,
-                mae.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP),
-                rmse.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP),
-                directionalAccuracy.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
-                overallSuccessRate.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
-                toleranceConfig.getCategory());
-
-        // Kayan Pencere İstatistikleri (1 Hafta: 5 gün, 1 Ay: 22 gün, 2 Ay: 44-60 gün)
-        BacktestReportDto.RollingWindowSummary oneWeekSummary = calculateWindowSummary("1 HAFTA (5 GÜN)", dailyRecords,
-                5, toleranceConfig);
-        BacktestReportDto.RollingWindowSummary oneMonthSummary = calculateWindowSummary("1 AY (22 GÜN)", dailyRecords,
-                22, toleranceConfig);
-        BacktestReportDto.RollingWindowSummary twoMonthsSummary = calculateWindowSummary("44 İş Günü (~2 Ay)",
-                dailyRecords, 44, toleranceConfig);
+        BacktestReportDto.RollingWindowSummary oneWeekSummary = calculateWindowSummary(
+                "1 HAFTA (5 GÜN)", dailyRecords, 5, toleranceConfig);
+        BacktestReportDto.RollingWindowSummary oneMonthSummary = calculateWindowSummary(
+                "1 AY (22 GÜN)", dailyRecords, 22, toleranceConfig);
+        BacktestReportDto.RollingWindowSummary twoMonthsSummary = calculateWindowSummary(
+                "44 İş Günü (~2 Ay)", dailyRecords, 44, toleranceConfig);
 
         boolean isSufficient = totalDays >= MIN_REQUIRED_DAYS;
         String status = isSufficient ? "SUCCESS" : "INSUFFICIENT_HISTORY";
         String message = isSufficient
                 ? "Backtest ekonometrik analizi başarıyla tamamlandı (" + totalDays + " seans günü)."
                 : "Backtest ekonometrik analizi için en az " + MIN_REQUIRED_DAYS
-                        + " günlük işlem verisi gereklidir (Mevcut: " + totalDays
-                        + " gün). Model güvenilirliği için veri birikimi beklenmektedir.";
+                        + " günlük işlem verisi gereklidir (Mevcut: " + totalDays + " gün).";
 
         return BacktestReportDto.builder()
                 .fundCode(normalizedCode)
@@ -667,8 +549,77 @@ public class BacktestService {
     }
 
     /**
-     * Günlük getiri tahminini hesaplar ve ertesi gün için ağırlık kaymasını (Weight
-     * Drift) günceller.
+     * Yeni snapshot devreye girdiğinde başlangıç ağırlıklarını yükler; simülasyon ay ortasında
+     * başlıyorsa rapor tarihinden {@code previousDate} kapanışına kadar ağırlık kaymasını uygular.
+     */
+    private void initializeSnapshotWeights(
+            FundSnapshot activeSnapshot,
+            List<Holding> holdings,
+            LocalDate previousDate,
+            Map<String, Map<LocalDate, BigDecimal>> tickerHistoryCache,
+            Map<UUID, BigDecimal> currentDriftedWeights) {
+
+        currentDriftedWeights.clear();
+
+        boolean isMidMonthStart = activeSnapshot.getSnapshotDate() != null
+                && previousDate != null
+                && previousDate.isAfter(activeSnapshot.getSnapshotDate())
+                && tickerHistoryCache != null && !tickerHistoryCache.isEmpty()
+                && weightDriftService != null;
+
+        if (isMidMonthStart) {
+            InstrumentClassificationService cls = classifier();
+            Map<String, BigDecimal> prevCloses = new HashMap<>();
+            for (Holding h : holdings) {
+                if (h.getInstrument() == null || h.getInstrument().getTicker() == null) {
+                    continue;
+                }
+                String ticker = h.getInstrument().getTicker().trim().toUpperCase(Locale.ROOT);
+                AssetClass ac = h.getInstrument().getAssetClass();
+                String title = h.getInstrument().getTitle();
+                if (cls.isNonPriceDriftedAsset(ticker, ac, title)) {
+                    continue;
+                }
+                Map<LocalDate, BigDecimal> hist = tickerHistoryCache.get(ticker);
+                if ((hist == null || hist.isEmpty()) && cls.isViopDerivative(ticker, ac, title)) {
+                    String underlying = cls.extractUnderlyingTicker(ticker, title);
+                    if (underlying != null) {
+                        hist = tickerHistoryCache.get(underlying);
+                        BigDecimal close = findLatestCloseOnOrBefore(hist, previousDate);
+                        if (close != null) {
+                            prevCloses.put(underlying, close);
+                        }
+                    }
+                } else {
+                    BigDecimal close = findLatestCloseOnOrBefore(hist, previousDate);
+                    if (close != null) {
+                        prevCloses.put(ticker, close);
+                    }
+                }
+            }
+
+            if (!prevCloses.isEmpty()) {
+                List<DriftedHoldingDto> drifted = weightDriftService.calculateDriftWithPreviousCloses(holdings, prevCloses);
+                if (drifted != null && !drifted.isEmpty()) {
+                    for (DriftedHoldingDto dto : drifted) {
+                        if (dto.getHoldingId() != null && dto.getEffectiveWeight() != null) {
+                            currentDriftedWeights.put(dto.getHoldingId(), dto.getEffectiveWeight());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        for (Holding h : holdings) {
+            BigDecimal initialW = h.getWeightRatio() != null ? h.getWeightRatio() : BigDecimal.ZERO;
+            currentDriftedWeights.put(h.getId(), initialW);
+        }
+    }
+
+    /**
+     * Tek bir işlem gününün net tahmini getirisini (brüt - takvim günü gider payı) hesaplar ve
+     * ertesi gün için ağırlıkları {@code w_i(t+1) = w_i(t) * (1 + r_i) / NAV_ratio} formülüyle günceller.
      */
     private SimulatedEstimate calculateDailyEstimateAndApplyDrift(
             Fund fund,
@@ -678,21 +629,14 @@ public class BacktestService {
             LocalDate previousDate,
             LocalDate testDate) {
 
-        // Testlerde mock'lanan weightDriftService çağrısını tetikle (Mockito
-        // uyumluluğu)
-        if (weightDriftService != null) {
-            try {
-                weightDriftService.calculateDrift(holdings);
-            } catch (Exception ignored) {
-            }
-        }
-
-        BigDecimal grossReturnSum = BigDecimal.ZERO;
+        InstrumentClassificationService cls = classifier();
+        BigDecimal annualPolicyRate = effectivePolicyRate();
+        BigDecimal grossReturnRaw = BigDecimal.ZERO;
         BigDecimal coveredWeightSum = BigDecimal.ZERO;
         BigDecimal totalEffectiveWeightSum = BigDecimal.ZERO;
 
-        Map<UUID, BigDecimal> nextDayUnnormalized = new HashMap<>();
-        BigDecimal totalUnnormalizedSum = BigDecimal.ZERO;
+        Map<UUID, BigDecimal> nextDayExposure = new HashMap<>(holdings.size());
+        BigDecimal navRatio = BigDecimal.ONE;
 
         long calendarDays = Math.max(1, ChronoUnit.DAYS.between(previousDate, testDate));
 
@@ -702,32 +646,30 @@ public class BacktestService {
                     hId,
                     holding.getWeightRatio() != null ? holding.getWeightRatio() : BigDecimal.ZERO);
 
-            totalEffectiveWeightSum = totalEffectiveWeightSum.add(effectiveWeight);
+            totalEffectiveWeightSum = totalEffectiveWeightSum.add(effectiveWeight.abs());
 
             String ticker = holding.getInstrument() != null ? holding.getInstrument().getTicker() : "UNKNOWN";
-            AssetClass assetClass = holding.getInstrument() != null ? holding.getInstrument().getAssetClass()
-                    : AssetClass.EQUITY;
+            String normalizedTicker = ticker != null ? ticker.trim().toUpperCase(Locale.ROOT) : "UNKNOWN";
+            String title = holding.getInstrument() != null ? holding.getInstrument().getTitle() : ticker;
+            AssetClass assetClass = holding.getInstrument() != null ? holding.getInstrument().getAssetClass() : AssetClass.EQUITY;
             boolean isShort = Boolean.TRUE.equals(holding.getIsShort());
 
-            MarketPriceDto priceDto = (priceMap != null) ? priceMap.get(ticker) : null;
-            BigDecimal assetReturn = BigDecimal.ZERO;
-            boolean isCovered = false;
+            MarketPriceDto priceDto = (priceMap != null) ? priceMap.get(normalizedTicker) : null;
+            BigDecimal assetReturn;
+            boolean isCovered;
 
-            String title = holding.getInstrument() != null ? holding.getInstrument().getTitle() : ticker;
-            boolean isRepoOrDeposit = assetClass == AssetClass.DEPOSIT || isDepositOrRepo(ticker, title);
-
-            if (priceDto != null && priceDto.getDailyChangeRatio() != null) {
-                assetReturn = priceDto.getDailyChangeRatio();
-                isCovered = true;
-            } else if (isRepoOrDeposit) {
-                BigDecimal annualRate = (priceDto != null && priceDto.getCurrentPrice() != null)
-                        ? priceDto.getCurrentPrice()
-                        : DEFAULT_REPO_ANNUAL_RATE;
-                assetReturn = annualRate.multiply(BigDecimal.valueOf(calendarDays))
+            if (cls.isMoneyMarketOrRepo(ticker, assetClass, title)) {
+                assetReturn = annualPolicyRate.multiply(BigDecimal.valueOf(calendarDays))
                         .divide(BigDecimal.valueOf(365), FINAL_SCALE, RoundingMode.HALF_UP);
                 isCovered = true;
-            } else if (isViopOrDerivative(ticker, assetClass, title)) {
-                String underlyingTicker = extractUnderlyingTicker(ticker, title);
+            } else if (cls.isBond(ticker, assetClass, title)) {
+                assetReturn = BigDecimal.ZERO;
+                isCovered = false;
+            } else if (priceDto != null && priceDto.getDailyChangeRatio() != null) {
+                assetReturn = priceDto.getDailyChangeRatio();
+                isCovered = true;
+            } else if (cls.isViopDerivative(ticker, assetClass, title)) {
+                String underlyingTicker = cls.extractUnderlyingTicker(ticker, title);
                 MarketPriceDto underlyingPrice = (underlyingTicker != null && priceMap != null)
                         ? priceMap.get(underlyingTicker)
                         : null;
@@ -744,49 +686,31 @@ public class BacktestService {
             }
 
             if (isCovered) {
-                coveredWeightSum = coveredWeightSum.add(effectiveWeight);
+                coveredWeightSum = coveredWeightSum.add(effectiveWeight.abs());
             }
 
             BigDecimal effectiveAssetReturn = isShort ? assetReturn.negate() : assetReturn;
-            BigDecimal contribution = effectiveWeight.multiply(effectiveAssetReturn)
-                    .setScale(FINAL_SCALE, RoundingMode.HALF_UP);
-            grossReturnSum = grossReturnSum.add(contribution);
+            BigDecimal contribution = effectiveWeight.multiply(effectiveAssetReturn);
+            grossReturnRaw = grossReturnRaw.add(contribution);
 
-            // Ağırlık kayması formülü: V_i(t) = w_i(t-1) * (1 + r_i(t))
-            BigDecimal growth = BigDecimal.ONE.add(effectiveAssetReturn);
-            BigDecimal unnormalizedWeight = effectiveWeight.multiply(growth);
-            nextDayUnnormalized.put(hId, unnormalizedWeight);
-            totalUnnormalizedSum = totalUnnormalizedSum.add(unnormalizedWeight);
+            navRatio = navRatio.add(contribution);
+            BigDecimal exposureGrowth = BigDecimal.ONE.add(assetReturn);
+            nextDayExposure.put(hId, effectiveWeight.multiply(exposureGrowth));
         }
 
-        // Ertesi günün açılış ağırlıklarını normalize et (Kaldıraçlı fonlarda brüt
-        // kaldıraç korunur)
-        if (totalUnnormalizedSum.compareTo(BigDecimal.ZERO) > 0) {
-            boolean isStandardFund = totalEffectiveWeightSum.compareTo(new BigDecimal("0.90")) >= 0
-                    && totalEffectiveWeightSum.compareTo(new BigDecimal("1.10")) <= 0;
-
-            for (Map.Entry<UUID, BigDecimal> entry : nextDayUnnormalized.entrySet()) {
-                BigDecimal normalizedWeight;
-                if (isStandardFund) {
-                    normalizedWeight = entry.getValue()
-                            .divide(totalUnnormalizedSum, 10, RoundingMode.HALF_UP);
-                } else {
-                    // Kaldıraçlı / Serbest Fonlar: Kılavuz Bölüm 9.2 gereği brüt kaldıracı koru
-                    normalizedWeight = entry.getValue()
-                            .multiply(totalEffectiveWeightSum)
-                            .divide(totalUnnormalizedSum, 10, RoundingMode.HALF_UP);
-                }
+        if (navRatio.compareTo(MIN_SAFE_NAV_RATIO) >= 0) {
+            for (Map.Entry<UUID, BigDecimal> entry : nextDayExposure.entrySet()) {
+                BigDecimal normalizedWeight = entry.getValue().divide(navRatio, 10, RoundingMode.HALF_UP);
                 currentDriftedWeights.put(entry.getKey(), normalizedWeight);
             }
         }
 
-        // Günlük gider kesintisi (Takvim günü bazlı: Pazartesi 3 günlük kesinti)
         BigDecimal annualFee = fund.getAnnualFeeRatio() != null ? fund.getAnnualFeeRatio() : BigDecimal.ZERO;
         BigDecimal dailyFee = annualFee.multiply(BigDecimal.valueOf(calendarDays))
                 .divide(BigDecimal.valueOf(365), FINAL_SCALE, RoundingMode.HALF_UP);
-        BigDecimal netReturn = grossReturnSum.subtract(dailyFee).setScale(FINAL_SCALE, RoundingMode.HALF_UP);
+        BigDecimal netReturn = grossReturnRaw.subtract(dailyFee).setScale(FINAL_SCALE, RoundingMode.HALF_UP);
 
-        BigDecimal coverageRatio = BigDecimal.ONE;
+        BigDecimal coverageRatio = BigDecimal.ZERO;
         if (totalEffectiveWeightSum.compareTo(BigDecimal.ZERO) > 0) {
             coverageRatio = coveredWeightSum.divide(totalEffectiveWeightSum, 4, RoundingMode.HALF_UP);
         }
@@ -794,34 +718,47 @@ public class BacktestService {
         return new SimulatedEstimate(netReturn, coverageRatio);
     }
 
-    /**
-     * Fonun tüm snapshot'larındaki hisselerin tarihsel kapanış serilerini önceden
-     * toplu çeker.
-     */
     private Map<String, Map<LocalDate, BigDecimal>> prefetchHistoricalCloses(
-            String fundCode, LocalDate minDate, LocalDate maxDate) {
+            List<FundSnapshot> snapshots,
+            Map<UUID, List<Holding>> holdingsBySnapshotId,
+            LocalDate minDate,
+            LocalDate maxDate) {
+        if (snapshots == null || snapshots.isEmpty()) {
+            return Collections.emptyMap();
+        }
         try {
-            List<FundSnapshot> snapshots = fundSnapshotRepository.findAllByFundCodeOrderByDateDesc(fundCode);
-            Set<String> allTickers = new HashSet<>();
+            InstrumentClassificationService cls = classifier();
+            Set<String> allTickers = new LinkedHashSet<>();
             for (FundSnapshot snap : snapshots) {
-                List<Holding> hList = holdingRepository.findBySnapshotIdWithInstrument(snap.getId());
+                if (snap == null || snap.getId() == null) {
+                    continue;
+                }
+                List<Holding> hList = holdingsBySnapshotId.computeIfAbsent(
+                        snap.getId(),
+                        id -> holdingRepository.findBySnapshotIdWithInstrument(id));
+                if (hList == null) {
+                    continue;
+                }
                 for (Holding h : hList) {
-                    if (h.getInstrument() != null && h.getInstrument().getTicker() != null) {
-                        String t = h.getInstrument().getTicker().trim().toUpperCase();
-                        allTickers.add(t);
-                        String title = h.getInstrument().getTitle();
-                        String underlying = extractUnderlyingTicker(t, title);
-                        if (underlying != null && !underlying.isBlank()) {
-                            allTickers.add(underlying.trim().toUpperCase());
-                        }
+                    if (h.getInstrument() == null || h.getInstrument().getTicker() == null) {
+                        continue;
+                    }
+                    String t = h.getInstrument().getTicker().trim().toUpperCase(Locale.ROOT);
+                    AssetClass ac = h.getInstrument().getAssetClass();
+                    String title = h.getInstrument().getTitle();
+                    if (cls.isNonTradableForEquityHistory(t, ac, title)) {
+                        continue;
+                    }
+                    allTickers.add(t);
+                    String underlying = cls.extractUnderlyingTicker(t, title);
+                    if (underlying != null && !underlying.isBlank()) {
+                        allTickers.add(underlying);
                     }
                 }
             }
 
             if (!allTickers.isEmpty()) {
                 LocalDate queryStart = minDate.minusDays(15);
-                log.info("[BacktestService] {} adet hissenin tarihsel verisi tek batch'te çekiliyor: [{} - {}]",
-                        allTickers.size(), queryStart, maxDate);
                 return historicalPriceProvider.getHistoricalClosesBatch(
                         new ArrayList<>(allTickers), queryStart, maxDate);
             }
@@ -831,51 +768,43 @@ public class BacktestService {
         return Collections.emptyMap();
     }
 
-    /**
-     * Belirli bir test günü için hisselerin kapanış fiyatlarını önbellekten çözer.
-     */
     private Map<String, MarketPriceDto> resolveHistoricalPricesForDay(
-            List<String> tickers,
+            List<Holding> holdings,
             LocalDate testDate,
             LocalDate previousDate,
             Map<String, Map<LocalDate, BigDecimal>> tickerHistoryCache) {
 
         Map<String, MarketPriceDto> result = new HashMap<>();
-        if (tickers == null || tickerHistoryCache == null) {
+        if (holdings == null || tickerHistoryCache == null) {
             return result;
         }
 
-        for (String ticker : tickers) {
-            if (ticker == null || ticker.isBlank())
+        InstrumentClassificationService cls = classifier();
+        for (Holding h : holdings) {
+            if (h.getInstrument() == null || h.getInstrument().getTicker() == null) {
                 continue;
-            String cleanTicker = ticker.trim().toUpperCase();
+            }
+            String cleanTicker = h.getInstrument().getTicker().trim().toUpperCase(Locale.ROOT);
+            AssetClass assetClass = h.getInstrument().getAssetClass();
+            String title = h.getInstrument().getTitle();
 
-            if (isDepositOrRepo(cleanTicker)) {
-                result.put(cleanTicker, MarketPriceDto.of(cleanTicker, DEFAULT_REPO_ANNUAL_RATE,
-                        DEFAULT_REPO_ANNUAL_RATE, "TCMB_REPO"));
+            if (cls.isNonTradableForEquityHistory(cleanTicker, assetClass, title)) {
                 continue;
             }
 
             Map<LocalDate, BigDecimal> history = tickerHistoryCache.get(cleanTicker);
-            if (history == null || history.isEmpty()) {
-                String underlying = extractUnderlyingTicker(cleanTicker, null);
+            if ((history == null || history.isEmpty()) && cls.isViopDerivative(cleanTicker, assetClass, title)) {
+                String underlying = cls.extractUnderlyingTicker(cleanTicker, title);
                 if (underlying != null) {
-                    history = tickerHistoryCache.get(underlying.trim().toUpperCase());
+                    history = tickerHistoryCache.get(underlying);
                 }
             }
             if (history == null || history.isEmpty()) {
                 continue;
             }
 
-            BigDecimal pCurr = history.get(testDate);
-            if (pCurr == null) {
-                pCurr = findLatestCloseOnOrBefore(history, testDate);
-            }
-
-            BigDecimal pPrev = history.get(previousDate);
-            if (pPrev == null) {
-                pPrev = findLatestCloseOnOrBefore(history, previousDate);
-            }
+            BigDecimal pCurr = history.getOrDefault(testDate, findLatestCloseOnOrBefore(history, testDate));
+            BigDecimal pPrev = history.getOrDefault(previousDate, findLatestCloseOnOrBefore(history, previousDate));
 
             if (pCurr != null && pPrev != null && pPrev.compareTo(BigDecimal.ZERO) > 0) {
                 result.put(cleanTicker, MarketPriceDto.of(cleanTicker, pCurr, pPrev, "HISTORICAL_YAHOO"));
@@ -885,8 +814,9 @@ public class BacktestService {
     }
 
     private BigDecimal findLatestCloseOnOrBefore(Map<LocalDate, BigDecimal> history, LocalDate date) {
-        if (history == null || date == null)
+        if (history == null || date == null) {
             return null;
+        }
         return history.entrySet().stream()
                 .filter(e -> !e.getKey().isAfter(date) && e.getValue() != null
                         && e.getValue().compareTo(BigDecimal.ZERO) > 0)
@@ -895,61 +825,8 @@ public class BacktestService {
                 .orElse(null);
     }
 
-    private boolean isDepositOrRepo(String symbol, String title) {
-        String upperTitle = (title != null) ? title.trim().toUpperCase(Locale.ROOT) : "";
-        if (upperTitle.contains("TEMİNAT") || upperTitle.contains("TEMINAT") || upperTitle.contains("TAKASBANK")
-                || upperTitle.contains("PARA PİYASASI") || upperTitle.contains("TERS REPO")
-                || upperTitle.contains("MEVDUAT")) {
-            return true;
-        }
-        if (symbol == null)
-            return false;
-        String upper = symbol.toUpperCase(Locale.ROOT);
-        return upper.contains("REPO") || upper.contains("MEVDUAT") || upper.contains("FAIZ")
-                || upper.contains("TAKASBANK") || upper.contains("PPF") || upper.equals("TPP")
-                || upper.equals("BPP") || upper.equals("TMM") || upper.equals("VIOP")
-                || upper.contains("TEMINAT") || upper.contains("TEMİNAT");
-    }
-
-    private boolean isDepositOrRepo(String symbol) {
-        return isDepositOrRepo(symbol, null);
-    }
-
-    private boolean isViopOrDerivative(String ticker, AssetClass assetClass, String title) {
-        if (isDepositOrRepo(ticker, title)) {
-            return false;
-        }
-        if (assetClass == AssetClass.VIOP) {
-            return true;
-        }
-        if (ticker == null)
-            return false;
-        String s = ticker.trim().toUpperCase(Locale.ROOT);
-        return s.startsWith("F_") || s.equals("AC4") || s.equals("PKV") || s.startsWith("PIS") || s.contains("PARDUS");
-    }
-
-    private String extractUnderlyingTicker(String viopTicker, String title) {
-        if (viopTicker == null) {
-            return null;
-        }
-        String clean = viopTicker.trim().toUpperCase(Locale.ROOT);
-        if (clean.startsWith("F_")) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^F_([A-Z0-9]+?)\\d{2,4}$")
-                    .matcher(clean);
-            if (m.find()) {
-                return m.group(1);
-            }
-            return clean.substring(2);
-        }
-        if (clean.equals("AC4") || clean.equals("PKV") || clean.startsWith("PIS") || clean.contains("PARDUS")) {
-            return "XU030";
-        }
-        return null;
-    }
-
     /**
-     * Fonun portföy dağılımı ve unvanına göre finansal volatilite ve tolerans
-     * kurallarını belirler.
+     * Fonun varlık dağılımı ve unvanına göre kategori bazlı strict/normal hata tolerans eşiklerini belirler.
      */
     private ToleranceConfig determineTolerance(Fund fund, List<Holding> sampleHoldings) {
         BigDecimal equityWeight = BigDecimal.ZERO;
@@ -980,52 +857,48 @@ public class BacktestService {
                 ? bondWeight.divide(totalWeight, 4, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
 
-        String title = (fund.getTitle() != null ? fund.getTitle() : "").toUpperCase(Locale.ROOT);
+        String title = InstrumentClassificationService.normalizeAsciiUpper(fund.getTitle());
 
-        if (depositRatio >= 0.70 || title.contains("PARA PİYASASI") || title.contains("LİKİT")
-                || title.contains("KISA VADELİ")) {
+        if (depositRatio >= 0.70 || title.contains("PARA PIYASASI") || title.contains("LIKIT")
+                || title.contains("KISA VADELI")) {
             return new ToleranceConfig(
                     "PARA PİYASASI / LİKİT",
-                    new BigDecimal("0.0002"), // Kusursuz: %0.02 (2 baz puan)
-                    new BigDecimal("0.0005"), // Normal Tolerans: %0.05 (5 baz puan)
+                    new BigDecimal("0.0002"),
+                    new BigDecimal("0.0005"),
                     "Para piyasası ve likit fonlarda günlük volatilite çok düşüktür; %0.05 tolerans sınırı uygulanır.");
-        } else if (bondRatio >= 0.60 || title.contains("BORÇLANMA") || title.contains("TAHVİL")
+        } else if (bondRatio >= 0.60 || title.contains("BORCLANMA") || title.contains("TAHVIL")
                 || title.contains("BONO")) {
             return new ToleranceConfig(
                     "BORÇLANMA ARAÇLARI",
-                    new BigDecimal("0.0010"), // Kusursuz: %0.10 (10 baz puan - Kılavuz 10.6)
-                    new BigDecimal("0.0020"), // Normal Tolerans: %0.20 (20 baz puan - Kılavuz 10.6)
+                    new BigDecimal("0.0010"),
+                    new BigDecimal("0.0020"),
                     "Tahvil/Bono fonlarında faiz getirisi ağırlıklı olduğundan %0.20 tolerans sınırı uygulanır.");
-        } else if (equityRatio >= 0.50 || title.contains("HİSSE")) {
-            boolean isHighBetaOrTech = title.contains("TEKNOLOJİ") || title.contains("TEKNOLOJI")
-                    || title.contains("BİLİŞİM") || title.contains("BILISIM")
+        } else if (equityRatio >= 0.50 || title.contains("HISSE")) {
+            boolean isHighBetaOrTech = title.contains("TEKNOLOJI") || title.contains("BILISIM")
                     || "TTE".equals(fund.getCode()) || "ICZ".equals(fund.getCode());
 
             if (isHighBetaOrTech) {
                 return new ToleranceConfig(
                         "TEKNOLOJİ / TEMATİK HİSSE (YÜKSEK BETA)",
-                        new BigDecimal("0.0050"), // Kusursuz: %0.50 (50 baz puan)
-                        new BigDecimal("0.0125"), // Normal Tolerans: %1.25 (125 baz puan - Kılavuz 10.6)
+                        new BigDecimal("0.0050"),
+                        new BigDecimal("0.0125"),
                         "BIST teknoloji ve tematik hisselerde seans içi oynaklık yüksek (%3-%6) olduğundan tolerans sınırı %1.25 olarak uygulanır.");
             }
 
             return new ToleranceConfig(
                     "HİSSE SENEDİ AĞIRLIKLI",
-                    new BigDecimal("0.0020"), // Kusursuz: %0.20 (20 baz puan - Kılavuz 10.6)
-                    new BigDecimal("0.0050"), // Normal Tolerans: %0.50 (50 baz puan - Kılavuz 10.6)
+                    new BigDecimal("0.0020"),
+                    new BigDecimal("0.0050"),
                     "Hisse senedi fonlarında seans içi volatilite yüksek olduğundan normal eşik %0.50, kusursuz eşik %0.20'dir.");
         } else {
             return new ToleranceConfig(
                     "DENGELİ / DEĞİŞKEN",
-                    new BigDecimal("0.0015"), // Kusursuz: %0.15 (15 baz puan - Kılavuz 10.6)
-                    new BigDecimal("0.0035"), // Normal Tolerans: %0.35 (35 baz puan - Kılavuz 10.6)
+                    new BigDecimal("0.0015"),
+                    new BigDecimal("0.0035"),
                     "Karma ve değişken fonlarda çoklu varlık sınıfları nedeniyle tolerans sınırı %0.35 olarak işletilir.");
         }
     }
 
-    /**
-     * Kayan pencere (Rolling Window) başarı özetini hesaplar.
-     */
     private BacktestReportDto.RollingWindowSummary calculateWindowSummary(
             String label,
             List<BacktestReportDto.DailyBacktestRecord> allRecords,
@@ -1050,15 +923,18 @@ public class BacktestService {
         for (BacktestReportDto.DailyBacktestRecord r : subList) {
             sumAbs = sumAbs.add(r.getAbsoluteError());
             sumSq = sumSq.add(r.getErrorDiff().multiply(r.getErrorDiff()));
-            if (r.isDirectionMatched())
+            if (r.isDirectionMatched()) {
                 dirMatch++;
-            if (r.getAbsoluteError().compareTo(toleranceConfig.getNormalThreshold()) <= 0)
+            }
+            if (r.getAbsoluteError().compareTo(toleranceConfig.getNormalThreshold()) <= 0) {
                 successCount++;
+            }
         }
 
         BigDecimal mae = sumAbs.divide(countBd, FINAL_SCALE, RoundingMode.HALF_UP);
-        BigDecimal mse = sumSq.divide(countBd, 10, RoundingMode.HALF_UP);
-        BigDecimal rmse = BigDecimal.valueOf(Math.sqrt(mse.doubleValue())).setScale(FINAL_SCALE, RoundingMode.HALF_UP);
+        BigDecimal mse = sumSq.divide(countBd, MSE_SCALE, RoundingMode.HALF_UP);
+        BigDecimal rmse = mse.sqrt(new MathContext(12, RoundingMode.HALF_UP))
+                .setScale(FINAL_SCALE, RoundingMode.HALF_UP);
         BigDecimal dirAcc = BigDecimal.valueOf(dirMatch).divide(countBd, 4, RoundingMode.HALF_UP);
         BigDecimal succRate = BigDecimal.valueOf(successCount).divide(countBd, 4, RoundingMode.HALF_UP);
 
@@ -1072,8 +948,27 @@ public class BacktestService {
                 .build();
     }
 
-    private BacktestReportDto buildEmptyReport(Fund fund, LocalDate startDate, LocalDate endDate) {
-        return buildEmptyReport(fund, startDate, endDate, BacktestReportDto.ChainIntegrityStatus.VALID, null, null);
+    /**
+     * Look-ahead bias'ı önlemek için yalnızca {@code snapshotDate < testDate} koşulunu sağlayan en güncel snapshot'ı seçer.
+     */
+    private FundSnapshot resolvePointInTimeSnapshot(
+            List<FundSnapshot> preloadedSnapshots, String normalizedCode, LocalDate testDate) {
+        if (preloadedSnapshots != null && !preloadedSnapshots.isEmpty()) {
+            FundSnapshot best = null;
+            for (FundSnapshot snap : preloadedSnapshots) {
+                if (snap.getSnapshotDate() != null && snap.getSnapshotDate().isBefore(testDate)) {
+                    if (best == null || snap.getSnapshotDate().isAfter(best.getSnapshotDate())) {
+                        best = snap;
+                    }
+                }
+            }
+            if (best != null) {
+                return best;
+            }
+        }
+        List<FundSnapshot> queried = fundSnapshotRepository.findLatestByFundCodeAndDateBefore(
+                normalizedCode, testDate, PageRequest.of(0, 1));
+        return (queried != null && !queried.isEmpty()) ? queried.get(0) : null;
     }
 
     private BacktestReportDto buildEmptyReport(
@@ -1081,21 +976,26 @@ public class BacktestService {
             LocalDate startDate,
             LocalDate endDate,
             BacktestReportDto.ChainIntegrityStatus chainStatus,
+            boolean requiresNewerSnapshot,
             String integrityWarningMessage,
-            LocalDate safeSimulationEndDate) {
+            LocalDate safeSimulationEndDate,
+            int availableSnapshotCount,
+            LocalDate earliestTestableDate,
+            String message) {
         return BacktestReportDto.builder()
                 .fundCode(fund.getCode())
                 .fundTitle(fund.getTitle())
                 .startDate(startDate)
                 .endDate(endDate)
                 .status("NO_DATA")
-                .message("Belirtilen tarih aralığında TEFAS resmi kapanış verisi bulunamadı.")
+                .message(message != null ? message : "Belirtilen tarih aralığında TEFAS resmi kapanış verisi bulunamadı.")
                 .chainStatus(chainStatus != null ? chainStatus : BacktestReportDto.ChainIntegrityStatus.VALID)
-                .requiresNewerSnapshot(chainStatus == BacktestReportDto.ChainIntegrityStatus.MISSING_LATEST_SNAPSHOT)
+                .requiresNewerSnapshot(requiresNewerSnapshot || chainStatus == BacktestReportDto.ChainIntegrityStatus.MISSING_LATEST_SNAPSHOT)
                 .integrityWarningMessage(integrityWarningMessage)
                 .safeSimulationEndDate(safeSimulationEndDate)
                 .minDaysRequired(MIN_REQUIRED_DAYS)
-                .availableSnapshotCount(0)
+                .availableSnapshotCount(availableSnapshotCount)
+                .earliestTestableDate(earliestTestableDate)
                 .totalDaysTested(0)
                 .snapshotTransitionLogs(Collections.emptyList())
                 .dailyRecords(Collections.emptyList())

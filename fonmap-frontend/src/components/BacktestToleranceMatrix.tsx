@@ -1,6 +1,5 @@
 'use client';
 
-import React from 'react';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -8,7 +7,6 @@ import {
   Target,
   Award,
   Layers,
-  HelpCircle,
 } from 'lucide-react';
 import { BacktestReport } from '@/types/fonmap';
 
@@ -28,13 +26,18 @@ export default function BacktestToleranceMatrix({
   }
 
   const code = (report.fundCode || '').toUpperCase();
-  const cat = (report.category || '').toUpperCase();
+  const cat = (report.category || '').toLocaleUpperCase('tr-TR');
 
   const isTechCategory = cat.includes('TEKNOLOJİ') || cat.includes('YÜKSEK BETA') || code === 'TTE' || code === 'ICZ';
-  const isMoneyMarket = !isTechCategory && (cat.includes('LİKİT') || cat.includes('PARA') || code === 'TI1' || code === 'TI2');
+  const isMoneyMarket = !isTechCategory && (cat.includes('LİKİT') || cat.includes('PARA') || code === 'TI1');
   const isBondCategory = !isTechCategory && !isMoneyMarket && (cat.includes('BORÇ') || cat.includes('TAHVİL') || cat.includes('BONO'));
   const isBroadEquity = !isTechCategory && !isMoneyMarket && !isBondCategory && (cat.includes('HİSSE') || code === 'THF' || code === 'KHA' || code === 'GAE');
   const isVariable = !isTechCategory && !isMoneyMarket && !isBondCategory && !isBroadEquity;
+
+  const dateRangeLabel =
+    report.startDate && report.endDate
+      ? ` (${report.startDate} – ${report.endDate})`
+      : '';
 
   const categoryTolerances = [
     {
@@ -46,7 +49,7 @@ export default function BacktestToleranceMatrix({
       isCurrent: isTechCategory,
     },
     {
-      category: 'Geniş Tabanlı Hisse Senedi (THF, KHA, GAE)',
+      category: 'Geniş Tabanlı Hisse Senedi (THF, KHA, GAE, TI2)',
       rule: 'Hisse payı ≥ %50',
       normal: '≤ %0.50 (50 bps)',
       strict: '≤ %0.20 (20 bps)',
@@ -54,7 +57,7 @@ export default function BacktestToleranceMatrix({
       isCurrent: isBroadEquity,
     },
     {
-      category: 'Para Piyasası / Likit Fonlar (TI1, TI2)',
+      category: 'Para Piyasası / Likit Fonlar (TI1)',
       rule: 'Repo/Nakit ≥ %75',
       normal: '≤ %0.05 (5 bps)',
       strict: '≤ %0.02 (2 bps)',
@@ -81,7 +84,6 @@ export default function BacktestToleranceMatrix({
 
   return (
     <div className="space-y-6">
-      {/* 🛡️ ZİNCİR BÜTÜNLÜĞÜ VE BOŞLUK KALKANI BİLDİRİMİ */}
       {report.requiresNewerSnapshot && (
         <div className="rounded-2xl border border-amber-500/40 bg-gradient-to-r from-amber-500/10 via-amber-950/20 to-slate-900/60 p-4.5 backdrop-blur-md shadow-xl flex items-start gap-3.5">
           <div className="p-2 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30 shrink-0 mt-0.5">
@@ -133,9 +135,7 @@ export default function BacktestToleranceMatrix({
         </div>
       )}
 
-      {/* 4 KADEMELİ EKONOMETRİK MODEL BAŞARI KARNESİ */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* 1. ORTALAMA MUTLAK HATA (MAE) */}
         <div className="glass-card rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-4 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
@@ -153,7 +153,6 @@ export default function BacktestToleranceMatrix({
           </p>
         </div>
 
-        {/* 2. ŞOK VE VOLATİLİTE RİSKİ (RMSE) */}
         <div className="glass-card rounded-2xl border border-teal-500/30 bg-teal-500/5 p-4 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-teal-400">
@@ -171,7 +170,6 @@ export default function BacktestToleranceMatrix({
           </p>
         </div>
 
-        {/* 3. YÖNSEL DOĞRULUK (% DIRECTIONAL ACCURACY) */}
         <div className="glass-card rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
@@ -189,7 +187,6 @@ export default function BacktestToleranceMatrix({
           </p>
         </div>
 
-        {/* 4. TESCİLLİ SEANS SAYISI / KAPSAMA */}
         <div className="glass-card rounded-2xl border border-slate-700/60 bg-slate-800/40 p-4 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -199,10 +196,10 @@ export default function BacktestToleranceMatrix({
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="font-mono text-3xl font-extrabold text-white">
-              {report.certifiedDaysCount ?? (report.totalDays - (report.missingDaysCount ?? 0))}
+              {report.certifiedDaysCount ?? ((report.totalDays ?? 0) - (report.missingDaysCount ?? 0))}
             </span>
             <span className="text-xs text-slate-400 font-mono">
-              / {report.totalDays ?? 15} seans
+              / {report.totalDays ?? 0} seans
             </span>
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
@@ -211,7 +208,6 @@ export default function BacktestToleranceMatrix({
         </div>
       </div>
 
-      {/* 2 GERÇEK FİYAT KARŞILAŞTIRMA KRİTERİ VE KATEGORİ TOLERANS TABLOSU */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 backdrop-blur-md">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
           <div>
@@ -239,8 +235,8 @@ export default function BacktestToleranceMatrix({
               <tr className="border-b border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 <th className="py-2.5 px-3">Fon Kategorisi</th>
                 <th className="py-2.5 px-3">Portföy Kuralı</th>
-                <th className="py-2.5 px-3">Beklenen MAE Bandı</th>
-                <th className="py-2.5 px-3">Beklenen RMSE Bandı</th>
+                <th className="py-2.5 px-3">Normal Tolerans Eşiği</th>
+                <th className="py-2.5 px-3">Kusursuz (Strict) Eşiği</th>
                 <th className="py-2.5 px-3">Ekonometrik Dinamik ve Gerekçe</th>
                 <th className="py-2.5 px-3 text-right">Durum</th>
               </tr>
@@ -283,11 +279,10 @@ export default function BacktestToleranceMatrix({
         </div>
       </div>
 
-      {/* GÜNLÜK SATIR SATIR TEFAS MUTABAKAT KARŞILAŞTIRMA GÜNLÜĞÜ */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 backdrop-blur-md">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
           <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-            Günlük TEFAS Kapanış Mutabakat Günlüğü (10 - 30 Eylül Seansları)
+            Günlük TEFAS Kapanış Mutabakat Günlüğü{dateRangeLabel}
           </h4>
           <span className="text-[11px] text-slate-400">
             Takasbank Resmi Kapanışları &middot; ⚪ Değer Yok: Resmi fiyat ilanı bekleniyor
@@ -308,11 +303,17 @@ export default function BacktestToleranceMatrix({
             </thead>
             <tbody className="divide-y divide-slate-800/50">
               {[...(report.dailyComparisons || [])]
-                .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                .sort((a, b) => b.date.localeCompare(a.date))
                 .map((row, idx) => {
-                  const isMissing = row.actualReturn === null;
+                  const actualReturn = row.actualReturn;
+                  const isMissing = actualReturn == null;
+                  const isDirectionMatched = isMissing
+                    ? null
+                    : row.directionMatched != null
+                      ? row.directionMatched
+                      : Math.sign(row.predictedReturn) === Math.sign(actualReturn);
                   return (
-                    <tr key={idx} className="hover:bg-slate-800/40">
+                    <tr key={row.date || idx} className="hover:bg-slate-800/40">
                       <td className="py-2 px-3 text-slate-300 font-semibold">{row.date}</td>
                       <td className="py-2 px-3 text-indigo-400 font-semibold">
                         <div>
@@ -335,15 +336,15 @@ export default function BacktestToleranceMatrix({
                               <div className="text-white text-[11px] font-mono">{row.actualTefasPrice.toFixed(4)} TL</div>
                             )}
                             <div className="text-[10px] text-emerald-400 font-semibold">
-                              {row.actualReturn! > 0
-                                ? `+${(row.actualReturn! * 100).toFixed(2)}%`
-                                : `${(row.actualReturn! * 100).toFixed(2)}%`}
+                              {actualReturn > 0
+                                ? `+${(actualReturn * 100).toFixed(2)}%`
+                                : `${(actualReturn * 100).toFixed(2)}%`}
                             </div>
                           </div>
                         )}
                       </td>
                       <td className="py-2 px-3">
-                        {isMissing || row.errorDiff === null ? (
+                        {isMissing || row.errorDiff == null ? (
                           <span className="text-slate-500">—</span>
                         ) : (
                           <span className="text-slate-300 font-mono">
@@ -355,7 +356,7 @@ export default function BacktestToleranceMatrix({
                         {isMissing ? (
                           <span className="text-slate-500">—</span>
                         ) : (
-                          row.directionMatched ? '✅' : '❌'
+                          isDirectionMatched ? '✅' : '❌'
                         )}
                       </td>
                       <td className="py-2 px-3 text-right font-sans">

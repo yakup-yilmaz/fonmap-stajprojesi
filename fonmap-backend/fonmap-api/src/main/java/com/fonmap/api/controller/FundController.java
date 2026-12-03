@@ -23,31 +23,19 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
- * =========================================================================================
- * 🏛️ FON YÖNETİM VE LİSTELEME REST CONTROLLER (FundController)
- * =========================================================================================
- *
- * 📌 NE İŞE YARAR? (JUNIOR MÜHENDİS REHBERİ):
- * Bu Controller, sistemimizin "Vitrin Müdürü"dür.
- * Frontend (Next.js) gösterge panelinin ana sayfasında gösterilecek fon kartlarını
- * ve bir fonun kartına tıklandığında açılan detay sayfasının ihtiyaç duyduğu temel
- * künye verilerini HTTP JSON formatında dış dünyaya sunar.
- *
- * 🏗️ MİMARİDEKİ ROLÜ:
- * 1. Tarayıcı / Frontend -> GET /api/v1/funds isteği atar.
- * 2. FundController     -> FundRepository'den aktif fonları çeker.
- * 3. FundSnapshotRepository -> Her fonun KAP'taki en son portföy büyüklüğünü (TNV),
- *    hisse oranını ve PDF indirilme/oluşturulma zamanı gibi meta verilerini ekler.
- * 4. Dış Dünyaya         -> Güvenli, sade ve tip-güvenli DTO (Record) listesi döner.
+ * Vitrin fon kataloğu, fon künye detayı ve kamuya açık ekonometrik backtest uç noktaları.
  */
 @RestController
 @RequestMapping("/api/v1/funds")
 @Slf4j
-@CrossOrigin(origins = "*") // Frontend Next.js geliştirme ortamı için CORS izni
-@Tag(name = "1. Fon Kataloğu (Fund Controller)", description = "Takip edilen fonların kart listesi ve künye detayları")
+@Tag(name = "1. Fon Kataloğu (Fund Controller)", description = "Takip edilen aktif fonların kart listesi ve künye detayları")
 @RequiredArgsConstructor
 public class FundController {
 
@@ -55,114 +43,40 @@ public class FundController {
     private final FundSnapshotRepository fundSnapshotRepository;
     private final BacktestService backtestService;
 
-    /**
-     * 1. UÇ NOKTA: Aktif Fon Kartları Listesi
-     * -------------------------------------------------------------------------------------
-     * Frontend Dashboard ve Admin ana ekranındaki fon kartlarını vitrin sırasına göre döner.
-     * Artık her fonun KAP PDF indirilme zamanı, rapor tarihi ve SHA-256 parmak izi de eklenmiştir.
-     *
-     * @return Sistemde aktif olan tüm fonların kart özet listesi
-     */
     @GetMapping
-    @Operation(
-            summary = "Aktif Fonların Kart Listesi",
-            description = "Ana sayfada gösterilecek aktif fonları vitrin sırasına göre son snapshot ve PDF raporu meta verileriyle listeler."
-    )
+    @Operation(summary = "Aktif Fonların Kart Listesi")
     public ResponseEntity<List<FundCardResponse>> getAllActiveFunds() {
         log.info("[FundController] GET /api/v1/funds isteği alındı.");
 
-        // 1. ADIM: Sadece aktif fonları vitrin sırasına göre çek
         List<Fund> funds = fundRepository.findAllActiveFundsOrdered();
+        Map<UUID, FundSnapshot> latestByFundId = fundSnapshotRepository.findLatestSnapshotsForAllActiveFunds()
+                .stream()
+                .filter(s -> s.getFund() != null && s.getFund().getId() != null)
+                .collect(Collectors.toMap(
+                        s -> s.getFund().getId(),
+                        Function.identity(),
+                        (a, b) -> (a.getCreatedAt() != null && b.getCreatedAt() != null
+                                && b.getCreatedAt().isAfter(a.getCreatedAt())) ? b : a));
 
-        // 2. ADIM: Her fon için en son portföy snapshot verisini bağla ve DTO'ya dönüştür
         List<FundCardResponse> responseList = funds.stream()
-                .map(fund -> {
-                    // En güncel 1 adet snapshot'ı ilişkili FundReport ile birlikte çek
-                    List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(
-                            fund.getCode(), PageRequest.of(0, 1));
-
-                    LocalDate snapshotDate = null;
-                    BigDecimal stockRatio = null;
-                    BigDecimal totalNetAssetValue = null;
-                    LocalDate reportDate = null;
-                    LocalDateTime reportDownloadedAt = null;
-                    String reportSource = null;
-                    String reportSha256 = null;
-                    String reportStatus = null;
-
-                    if (!snapshots.isEmpty()) {
-                        FundSnapshot latest = snapshots.get(0);
-                        snapshotDate = latest.getSnapshotDate();
-                        stockRatio = latest.getStockRatio();
-                        totalNetAssetValue = latest.getTotalNetAssetValue();
-
-                        // PDF Rapor Meta Verileri (İndirilme Zamanı, Dönem ve SHA-256 Hash)
-                        if (latest.getReport() != null) {
-                            FundReport report = latest.getReport();
-                            reportDate = report.getReportDate();
-                            reportDownloadedAt = report.getCreatedAt();
-                            reportSource = report.getPdfUrl();
-                            reportSha256 = report.getPdfSha256();
-                            reportStatus = report.getStatus() != null ? report.getStatus().name() : "PARSED";
-                        } else {
-                            reportDate = latest.getSnapshotDate();
-                            reportDownloadedAt = latest.getCreatedAt();
-                            reportStatus = "PARSED";
-                        }
-                    }
-
-                    return new FundCardResponse(
-                            fund.getId(),
-                            fund.getCode(),
-                            fund.getTitle(),
-                            fund.getManager(),
-                            fund.getAnnualFeeRatio(),
-                            fund.getDisplayOrder(),
-                            snapshotDate,
-                            stockRatio,
-                            totalNetAssetValue,
-                            reportDate,
-                            reportDownloadedAt,
-                            reportSource,
-                            reportSha256,
-                            reportStatus
-                    );
-                })
+                .map(fund -> toFundCardResponse(fund, latestByFundId.get(fund.getId())))
                 .toList();
 
         return ResponseEntity.ok(responseList);
     }
 
-    /**
-     * 2. UÇ NOKTA: Tek Bir Fonun Detay Bilgisi
-     * -------------------------------------------------------------------------------------
-     * Kullanıcı bir fon kartına tıkladığında fonun kurucu şirketi, yıllık gider kesintisi,
-     * yürürlükteki portföy büyüklüğü ve PDF raporunun ne zaman indirilip işlendiği gibi
-     * tüm künye alanlarını döner.
-     *
-     * @param code 3 harfli fon kodu (Büyük/küçük harf duyarsız: "thf" -> "THF")
-     * @return Fonun tüm detaylarını ve PDF meta verilerini içeren DTO
-     */
     @GetMapping("/{code}")
-    @Operation(
-            summary = "Tek Bir Fonun Künye Detayı",
-            description = "Fon koduna göre (Örn: THF, TTE) fonun kurucu şirketi, gider oranı ve son portföy/PDF meta verilerini döner."
-    )
+    @Operation(summary = "Tek Bir Fonun Künye Detayı")
     public ResponseEntity<FundDetailResponse> getFundByCode(
-            @Parameter(description = "3 harfli resmi fon kodu (Örn: THF, TTE)", example = "THF")
-            @PathVariable String code) {
+            @Parameter(description = "Resmi fon kodu", example = "TTE") @PathVariable String code) {
 
-        String normalizedCode = code.trim().toUpperCase();
-        log.info("[FundController] GET /api/v1/funds/{} detayı istendi.", normalizedCode);
-
-        // 1. ADIM: Fonu veritabanında ara; yoksa HTTP 404 Not Found dön
-        Fund fund = fundRepository.findByCode(normalizedCode)
+        String normalizedCode = code.trim().toUpperCase(Locale.ROOT);
+        Fund fund = fundRepository.findActiveByCode(normalizedCode)
                 .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND, "Sistemde '" + normalizedCode + "' kodlu bir fon bulunamadı!"));
+                        HttpStatus.NOT_FOUND, "Sistemde '" + normalizedCode + "' kodlu aktif bir fon bulunamadı!"));
 
-        // 2. ADIM: Fonun en güncel snapshot kaydını ve ilişkili PDF raporunu bul
-        List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(
-                normalizedCode, PageRequest.of(0, 1));
+        List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(normalizedCode, PageRequest.of(0, 1));
+        FundSnapshot latest = snapshots.isEmpty() ? null : snapshots.get(0);
 
         LocalDate snapshotDate = null;
         BigDecimal stockRatio = null;
@@ -175,8 +89,7 @@ public class FundController {
         String reportSha256 = null;
         String reportStatus = null;
 
-        if (!snapshots.isEmpty()) {
-            FundSnapshot latest = snapshots.get(0);
+        if (latest != null) {
             snapshotDate = latest.getSnapshotDate();
             stockRatio = latest.getStockRatio();
             viopCashRatio = latest.getViopCashRatio();
@@ -186,7 +99,7 @@ public class FundController {
             if (latest.getReport() != null) {
                 FundReport report = latest.getReport();
                 reportDate = report.getReportDate();
-                reportDownloadedAt = report.getCreatedAt();
+                reportDownloadedAt = report.getPublishDate() != null ? report.getPublishDate() : report.getCreatedAt();
                 reportSource = report.getPdfUrl();
                 reportSha256 = report.getPdfSha256();
                 reportStatus = report.getStatus() != null ? report.getStatus().name() : "PARSED";
@@ -197,8 +110,7 @@ public class FundController {
             }
         }
 
-        // 3. ADIM: İstemciye DTO olarak yanıt ver
-        FundDetailResponse response = new FundDetailResponse(
+        return ResponseEntity.ok(new FundDetailResponse(
                 fund.getId(),
                 fund.getCode(),
                 fund.getTitle(),
@@ -215,52 +127,74 @@ public class FundController {
                 reportDownloadedAt,
                 reportSource,
                 reportSha256,
-                reportStatus
-        );
-
-        return ResponseEntity.ok(response);
+                reportStatus));
     }
 
-    /**
-     * 3. UÇ NOKTA: Fonun Ekonometrik Backtest ve Doğruluk Raporu (Genel / Müşteri Erişimi)
-     * -------------------------------------------------------------------------------------
-     * Belirtilen fon için geçmiş seans günlerinin TEFAS verileriyle model tahminlerini
-     * kıyaslar ve ekonometrik başarı karnesini (MAE, RMSE, Yönsel Başarı, Kümülatif Getiri) döner.
-     *
-     * @param code Fon borsa kodu (Örn: "THF", "TTE", "KHA")
-     * @param startDate Opsiyonel başlangıç tarihi (YYYY-MM-DD)
-     * @param endDate Opsiyonel bitiş tarihi (YYYY-MM-DD)
-     * @return Ekonometrik başarı karnesi DTO'su
-     */
     @GetMapping("/{code}/backtest")
-    @Operation(
-            summary = "Fonun Ekonometrik Backtest Raporunu Getir (Müşteri/Genel)",
-            description = "Fonun geçmiş seans günlerinde modelin TEFAS ile ne kadar uyumlu çalıştığını (MAE, RMSE, Başarı Oranı) döner."
-    )
+    @Operation(summary = "Fonun Ekonometrik Backtest Raporunu Getir")
     public ResponseEntity<BacktestReportDto> getFundBacktest(
-            @Parameter(description = "Hedef fon kodu (Örn: THF, TTE)", example = "THF")
             @PathVariable String code,
-            @Parameter(description = "Başlangıç Tarihi (YYYY-MM-DD)", example = "2026-08-01")
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
-            @Parameter(description = "Bitiş Tarihi (YYYY-MM-DD)", example = "2026-09-30")
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate) {
 
-        String normalizedCode = code.trim().toUpperCase();
-        log.info("[FundController] GET /api/v1/funds/{}/backtest isteği alındı (Aralık: {} - {})",
-                normalizedCode, startDate, endDate);
+        if (startDate != null && endDate != null && startDate.isAfter(endDate)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Başlangıç tarihi bitiş tarihinden sonra olamaz!");
+        }
+        String normalizedCode = code.trim().toUpperCase(Locale.ROOT);
+        fundRepository.findActiveByCode(normalizedCode)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Sistemde '" + normalizedCode + "' kodlu aktif bir fon bulunamadı!"));
 
-        BacktestReportDto report = backtestService.getOrRunBacktest(normalizedCode, startDate, endDate, false);
-        return ResponseEntity.ok(report);
+        return ResponseEntity.ok(backtestService.getOrRunBacktest(normalizedCode, startDate, endDate, false));
     }
 
-    // =========================================================================================
-    // 📦 DTO (DATA TRANSFER OBJECT) RECORD TANIMLARI
-    // =========================================================================================
+    private FundCardResponse toFundCardResponse(Fund fund, FundSnapshot latest) {
+        LocalDate snapshotDate = null;
+        BigDecimal stockRatio = null;
+        BigDecimal totalNetAssetValue = null;
+        LocalDate reportDate = null;
+        LocalDateTime reportDownloadedAt = null;
+        String reportSource = null;
+        String reportSha256 = null;
+        String reportStatus = null;
 
-    /**
-     * Dashboard ve Admin Ana Ekran Fon Kartı DTO'su.
-     * Artık PDF indirilme zamanı ve hash parmak izini de taşır.
-     */
+        if (latest != null) {
+            snapshotDate = latest.getSnapshotDate();
+            stockRatio = latest.getStockRatio();
+            totalNetAssetValue = latest.getTotalNetAssetValue();
+
+            if (latest.getReport() != null) {
+                FundReport report = latest.getReport();
+                reportDate = report.getReportDate();
+                reportDownloadedAt = report.getPublishDate() != null ? report.getPublishDate() : report.getCreatedAt();
+                reportSource = report.getPdfUrl();
+                reportSha256 = report.getPdfSha256();
+                reportStatus = report.getStatus() != null ? report.getStatus().name() : "PARSED";
+            } else {
+                reportDate = latest.getSnapshotDate();
+                reportDownloadedAt = latest.getCreatedAt();
+                reportStatus = "PARSED";
+            }
+        }
+
+        return new FundCardResponse(
+                fund.getId(),
+                fund.getCode(),
+                fund.getTitle(),
+                fund.getManager(),
+                fund.getAnnualFeeRatio(),
+                fund.getDisplayOrder(),
+                snapshotDate,
+                stockRatio,
+                totalNetAssetValue,
+                reportDate,
+                reportDownloadedAt,
+                reportSource,
+                reportSha256,
+                reportStatus);
+    }
+
     public record FundCardResponse(
             UUID id,
             String code,
@@ -271,16 +205,13 @@ public class FundController {
             LocalDate latestSnapshotDate,
             BigDecimal latestStockRatio,
             BigDecimal latestTotalNetAssetValue,
-            LocalDate reportDate,            // KAP Raporunun ait olduğu dönem sonu (Örn: 2026-08-31)
-            LocalDateTime reportDownloadedAt,// Sisteme indirilip veritabanına işlendiği an
-            String reportSource,             // Rapor kaynağı (KAP Otomasyon URL veya dosya adı)
-            String reportSha256,             // Dosyanın SHA-256 güvenlik parmak izi
-            String reportStatus              // PARSED, DOWNLOADED, FAILED
-    ) {}
+            LocalDate reportDate,
+            LocalDateTime reportDownloadedAt,
+            String reportSource,
+            String reportSha256,
+            String reportStatus) {
+    }
 
-    /**
-     * Fon Detay Ekranı Künye DTO'su.
-     */
     public record FundDetailResponse(
             UUID id,
             String code,
@@ -298,6 +229,6 @@ public class FundController {
             LocalDateTime reportDownloadedAt,
             String reportSource,
             String reportSha256,
-            String reportStatus
-    ) {}
+            String reportStatus) {
+    }
 }

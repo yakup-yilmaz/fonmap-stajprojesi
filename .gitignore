@@ -39,6 +39,12 @@ stajbelge/
 samples/
 **/samples/
 
+# Geçici çalışma ve derleme artıkları
+scratch/
+scratch_*
+$null
+page.html
+*.tsbuildinfo
+
 cookies.txt
 *.cookies
-.env

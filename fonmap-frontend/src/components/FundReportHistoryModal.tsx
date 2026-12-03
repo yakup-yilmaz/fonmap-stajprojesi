@@ -4,20 +4,17 @@ import React, { useState, useEffect } from 'react';
 import {
   X,
   FileText,
-  Calendar,
-  Clock,
   CheckCircle2,
   AlertCircle,
   Copy,
   Check,
   HardDrive,
   History,
-  ArrowRight,
   Loader2,
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
-import { FundReportHistory, FundReportItem, DiskReportFile } from '@/types/fonmap';
+import { FundReportHistory } from '@/types/fonmap';
 import { fetchFundReportHistory, loadDiskReportFile } from '@/lib/api';
 
 interface FundReportHistoryModalProps {
@@ -48,17 +45,41 @@ export default function FundReportHistoryModal({
       setErrorMsg(null);
       const res = await fetchFundReportHistory(fundCode);
       setData(res);
-    } catch (err: any) {
-      setErrorMsg('Rapor geçmişi yüklenirken hata oluştu: ' + (err?.message || 'Bilinmeyen hata'));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
+      setErrorMsg('Rapor geçmişi yüklenirken hata oluştu: ' + message);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen && fundCode) {
-      loadHistory();
-    }
+    if (!isOpen || !fundCode) return;
+    let isCancelled = false;
+    const init = async () => {
+      try {
+        setLoading(true);
+        setErrorMsg(null);
+        setSuccessMsg(null);
+        const res = await fetchFundReportHistory(fundCode);
+        if (!isCancelled) {
+          setData(res);
+        }
+      } catch (err: unknown) {
+        if (!isCancelled) {
+          const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
+          setErrorMsg('Rapor geçmişi yüklenirken hata oluştu: ' + message);
+        }
+      } finally {
+        if (!isCancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    init();
+    return () => {
+      isCancelled = true;
+    };
   }, [isOpen, fundCode]);
 
   if (!isOpen) return null;
@@ -75,13 +96,21 @@ export default function FundReportHistoryModal({
       setErrorMsg(null);
       setSuccessMsg(null);
       const res = await loadDiskReportFile(fundCode, fileName);
-      setSuccessMsg(`'${fileName}' dosyası başarıyla devreye alındı! Portföy TNV: ${res.totalNetAssetValue.toLocaleString('tr-TR')} TL`);
+      const tnvStr = res.totalNetAssetValue != null
+        ? `${Number(res.totalNetAssetValue).toLocaleString('tr-TR')} TL`
+        : '—';
+      setSuccessMsg(
+        res.alreadyImported
+          ? res.message || `'${fileName}' zaten sistemde kayıtlı; mevcut portföy korundu.`
+          : `'${fileName}' dosyası başarıyla devreye alındı! Portföy TNV: ${tnvStr}`
+      );
       await loadHistory();
       if (onReportActivated) {
         onReportActivated();
       }
-    } catch (err: any) {
-      setErrorMsg('Dosya yüklenirken hata oluştu: ' + (err?.message || 'Hata'));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Hata';
+      setErrorMsg('Dosya yüklenirken hata oluştu: ' + message);
     } finally {
       setActionLoading(null);
     }
@@ -99,8 +128,6 @@ export default function FundReportHistoryModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
       <div className="relative w-full max-w-4xl max-h-[90vh] flex flex-col rounded-3xl border border-slate-800 bg-slate-950/95 shadow-2xl overflow-hidden font-sans">
-        
-        {/* HEADER */}
         <div className="flex items-center justify-between border-b border-slate-800/80 p-6 bg-slate-900/50">
           <div className="flex items-center gap-3">
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400">
@@ -140,9 +167,7 @@ export default function FundReportHistoryModal({
           </div>
         </div>
 
-        {/* BODY */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
-          {/* DURUM MESAJLARI */}
           {errorMsg && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300 flex items-center gap-2">
               <AlertCircle className="h-4 w-4 flex-shrink-0" />
@@ -164,7 +189,6 @@ export default function FundReportHistoryModal({
             </div>
           ) : (
             <>
-              {/* 1. BÖLÜM: ŞU ANKİ AKTİF DOSYA */}
               <div>
                 <div className="flex items-center justify-between mb-3">
                   <div className="flex items-center gap-2">
@@ -201,7 +225,6 @@ export default function FundReportHistoryModal({
                       </div>
                     </div>
 
-                    {/* METRİKLER */}
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-5 pt-4 border-t border-emerald-500/20 text-xs">
                       <div className="rounded-xl bg-slate-900/80 p-2.5 border border-slate-800">
                         <span className="text-[10px] text-slate-400 uppercase font-semibold block">Rapor Dönemi</span>
@@ -234,7 +257,6 @@ export default function FundReportHistoryModal({
                       </div>
                     </div>
 
-                    {/* SHA256 */}
                     {data.activeReport.sha256Hash && (
                       <div className="mt-4 flex items-center justify-between gap-2 rounded-xl bg-slate-950/80 border border-slate-800/80 px-3 py-2 text-xs">
                         <div className="flex items-center gap-2 overflow-hidden">
@@ -269,7 +291,6 @@ export default function FundReportHistoryModal({
                 )}
               </div>
 
-              {/* 2. BÖLÜM: BUNDAN ÖNCE KULLANILAN DOSYALAR */}
               <div>
                 <div className="flex items-center justify-between mb-3">
                   <div className="flex items-center gap-2">
@@ -334,7 +355,6 @@ export default function FundReportHistoryModal({
                 )}
               </div>
 
-              {/* 3. BÖLÜM: DİSKTE BULUNAN ÖRNEK VE ARŞİV DOSYALARI (samples/ KLASÖRÜ) */}
               <div>
                 <div className="flex items-center justify-between mb-3">
                   <div className="flex items-center gap-2">
@@ -388,7 +408,7 @@ export default function FundReportHistoryModal({
                           ) : (
                             <button
                               onClick={() => handleActivateDiskFile(file.fileName)}
-                              disabled={actionLoading === file.fileName}
+                              disabled={actionLoading !== null}
                               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all shadow-md active:scale-95 disabled:opacity-50"
                             >
                               {actionLoading === file.fileName ? (
@@ -413,7 +433,6 @@ export default function FundReportHistoryModal({
           )}
         </div>
 
-        {/* FOOTER */}
         <div className="border-t border-slate-800/80 p-4 bg-slate-900/50 flex items-center justify-between text-xs text-slate-400 font-mono">
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />

@@ -42,16 +42,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /**
- * RealWorldVerificationTest — 31.08.2026 -> 22.09.2026 -> 23.09.2026 Gerçek Borsa Doğrulama Simülasyonu
- * ====================================================================================================
- *
- * SENARYO:
- * 1. t_0 (31 Ağustos 2026): samples/THF_2026_08.pdf gerçek raporu okunur (133 holding).
- * 2. t-1 (22 Eylül 2026 - Dün): Dünkü borsa kapanış fiyatlarıyla WeightDriftService çalıştırılır.
- * 3. t (23 Eylül 2026 - Bugün): Bugünkü canlı seans fiyatlarıyla ReturnCalculationService çalıştırılır,
- *    anlık tahmini getiri ve tahmini TL fiyatı üretilir.
- * 4. Gece 23:00 (23 Eylül 2026): ReconciliationService çalıştırılır, TEFAS ile model tahmini kıyaslanır!
+ * Gerçek örnek KAP PDF'leri üzerinden ağırlık kayması, seans içi getiri, TEFAS mutabakatı
+ * ve çok aylık backtest akışlarını uçtan uca doğrulayan simülasyon testleri.
  */
+@org.junit.jupiter.api.Tag("integration")
 @ExtendWith(MockitoExtension.class)
 class RealWorldVerificationTest {
 
@@ -79,11 +73,10 @@ class RealWorldVerificationTest {
         System.out.println(">>> 🚀 GERÇEK BORSA VERİSİ DOĞRULAMA SİMÜLASYONU BAŞLATILIYOR (FON: THF) <<<");
         System.out.println("================================================================================");
 
-        // 1. AŞAMA: Gerçek PDF Dosyasını Oku (31 Ağustos 2026)
         File pdfFile = resolveSampleFile("THF_2026_08.pdf");
 
         byte[] pdfBytes = Files.readAllBytes(pdfFile.toPath());
-        TeraPdfParser parser = new TeraPdfParser();
+        SpkLandscapePdfParser parser = new SpkLandscapePdfParser();
         ParsedPortfolioReportDto parsedReport = parser.parse(pdfBytes, "THF");
 
         System.out.printf("1. [KAP PDF'İ OKUNDU]: %s, Tarih: %s, TNV: %,.2f TL, Holding Sayısı: %d%n",
@@ -114,7 +107,7 @@ class RealWorldVerificationTest {
                 .id(UUID.randomUUID())
                 .code("THF")
                 .title("Tera Portföy Hisse Senedi Serbest Fon")
-                .annualFeeRatio(new BigDecimal("0.0200")) // %2.00 Yıllık Gider
+                .annualFeeRatio(new BigDecimal("0.0200"))
                 .build();
 
         FundSnapshot snapshot = FundSnapshot.builder()
@@ -124,7 +117,6 @@ class RealWorldVerificationTest {
                 .totalNetAssetValue(parsedReport.getTotalNetAssetValue())
                 .build();
 
-        // PDF'teki TÜM 133 holding satırını dönüştür (Hisseler + Fiyatı Olmayan Nakit/Teminat Kalemleri)
         List<Holding> holdings = new ArrayList<>();
         int equityCount = 0;
         int nonEquityCount = 0;
@@ -168,18 +160,16 @@ class RealWorldVerificationTest {
         System.out.printf("   -> Ham PDF Ağırlık Toplamı: %%%.2f (WeightDriftService tarafından %%100'e normalize edilecek)%n",
                 totalWeight.multiply(BigDecimal.valueOf(100)));
 
-        // 2. AŞAMA: 21 Eylül (t-1) Kapanış Fiyatlarıyla WeightDriftService Çalıştır (22 Eylül Sabahı Açılışı İçin)
         WeightDriftService weightDriftService = new WeightDriftService(holdingRepository, fundSnapshotRepository, priceService);
 
-        // 21 Eylül Kapanış Fiyatları: Sadece gerçek hisselerin borsa fiyatı var, nakit/teminatların fiyatı yok!
+        // Yalnızca borsada işlem gören hisseler için 21 Eylül kapanışı (+%12) üret
         Map<String, MarketPriceDto> priceMap21 = new HashMap<>();
         for (Holding h : holdings) {
             String ticker = h.getInstrument().getTicker();
             BigDecimal baseP0 = h.getReportPrice();
 
-            // Sadece hisse olanların borsa fiyatı var (Bono ve teminatların tahta fiyatı yok!)
             if (h.getInstrument().getAssetClass() == AssetClass.EQUITY && baseP0 != null && baseP0.compareTo(BigDecimal.ZERO) > 0) {
-                BigDecimal p21 = baseP0.multiply(new BigDecimal("1.12")).setScale(2, RoundingMode.HALF_UP); // 31 Ağu -> 21 Eyl ortalama %12 prim
+                BigDecimal p21 = baseP0.multiply(new BigDecimal("1.12")).setScale(2, RoundingMode.HALF_UP);
                 priceMap21.put(ticker, MarketPriceDto.builder()
                         .symbol(ticker)
                         .previousClose(p21)
@@ -206,7 +196,6 @@ class RealWorldVerificationTest {
                     d.getEffectiveWeight().multiply(BigDecimal.valueOf(100)));
         }
 
-        // 3. AŞAMA: 22 Eylül 18:10 Seans Kapanışı Tahmini (ReturnCalculationService)
         ReturnCalculationService calculationService = new ReturnCalculationService(
                 fundRepository, fundSnapshotRepository, holdingRepository,
                 estimateRunRepository, estimateDetailRepository,
@@ -215,17 +204,16 @@ class RealWorldVerificationTest {
 
         when(holdingRepository.findBySnapshotIdWithInstrument(any())).thenReturn(holdings);
 
-        // 22 Eylül Seans Fiyatları: BIST hisselerinin gün içi kapanış getirileri (THYAO +%2.40, EREGL -%1.50 vb.)
         Map<String, MarketPriceDto> seans22PriceMap = new HashMap<>();
         for (Map.Entry<String, MarketPriceDto> entry : priceMap21.entrySet()) {
             String ticker = entry.getKey();
             BigDecimal p21 = entry.getValue().getPreviousClose();
-            BigDecimal changeRatio = new BigDecimal("0.0120"); // Ortalama +%1.20
+            BigDecimal changeRatio = new BigDecimal("0.0120");
 
             if (ticker.contains("THYAO")) {
-                changeRatio = new BigDecimal("0.0240"); // +%2.40
+                changeRatio = new BigDecimal("0.0240");
             } else if (ticker.contains("EREGL")) {
-                changeRatio = new BigDecimal("-0.0150"); // -%1.50
+                changeRatio = new BigDecimal("-0.0150");
             }
 
             BigDecimal p22 = p21.multiply(BigDecimal.ONE.add(changeRatio)).setScale(2, RoundingMode.HALF_UP);
@@ -240,7 +228,6 @@ class RealWorldVerificationTest {
 
         when(priceService.getPrices(anyList())).thenReturn(seans22PriceMap);
 
-        // 21 Eylül Gecesi Açıklanan Resmi TEFAS Fiyatı (11.058320 TL)
         TefasFundDto tefas21Sep = TefasFundDto.builder()
                 .fundCode("THF")
                 .unitPrice(new BigDecimal("11.058320"))
@@ -278,14 +265,12 @@ class RealWorldVerificationTest {
         }
 
 
-        // 4. AŞAMA: 22 Eylül Gece 23:00 TEFAS Mutabakatı (ReconciliationService)
         ReconciliationService reconciliationService = new ReconciliationService(
                 fundRepository, estimateRunRepository, reconciliationResultRepository, tefasClient
         );
 
         when(fundRepository.findByCode("THF")).thenReturn(Optional.of(thfFund));
 
-        // 22 Eylül seans sonu üretilen son tahmin kaydımız
         EstimateRun finalEstimateRun = EstimateRun.builder()
                 .id(UUID.randomUUID())
                 .fund(thfFund)
@@ -295,11 +280,10 @@ class RealWorldVerificationTest {
 
         when(estimateRunRepository.findEstimateHistory(any(), any(), any())).thenReturn(List.of(finalEstimateRun));
 
-        // 22 Eylül Gece 23:00 TEFAS'ın Açıkladığı Gerçekleşen Getiri (Örn: +%1.15 gelmiş olsun)
         TefasFundDto tefas22SepNight = TefasFundDto.builder()
                 .fundCode("THF")
                 .unitPrice(new BigDecimal("11.185500"))
-                .dailyReturn(new BigDecimal("0.011500")) // +%1.15 resmi getiri
+                .dailyReturn(new BigDecimal("0.011500"))
                 .priceDate(LocalDate.of(2026, 9, 22))
                 .build();
 
@@ -330,11 +314,10 @@ class RealWorldVerificationTest {
         System.out.println(">>> 🎯 TÜM SİSTEM UÇTAN UCA KUSURSUZ DOĞRULANDI! <<<");
         System.out.println("================================================================================");
 
-        // Assertions
         assertThat(liveEstimate.getEstimatedReturn()).isNotNull();
         assertThat(liveEstimate.getEstimatedPrice()).isGreaterThan(liveEstimate.getCurrentPrice());
         assertThat(reconciliationResult.isVerified()).isTrue();
-        assertThat(reconciliationResult.getAbsoluteError()).isLessThan(new BigDecimal("0.01")); // %1'den az sapma
+        assertThat(reconciliationResult.getAbsoluteError()).isLessThan(new BigDecimal("0.01"));
     }
 
     @Test
@@ -343,7 +326,7 @@ class RealWorldVerificationTest {
         File pdfFile = resolveSampleFile("THF_2026_08.pdf");
 
         byte[] pdfBytes = Files.readAllBytes(pdfFile.toPath());
-        TeraPdfParser parser = new TeraPdfParser();
+        SpkLandscapePdfParser parser = new SpkLandscapePdfParser();
         ParsedPortfolioReportDto parsed = parser.parse(pdfBytes, "THF");
 
         boolean foundViopOrTeminat = false;
@@ -423,13 +406,12 @@ class RealWorldVerificationTest {
         File pdfFile = resolveSampleFile("TLY_2026_08.pdf");
 
         byte[] pdfBytes = Files.readAllBytes(pdfFile.toPath());
-        TeraPdfParser parser = new TeraPdfParser();
+        SpkLandscapePdfParser parser = new SpkLandscapePdfParser();
         ParsedPortfolioReportDto parsed = parser.parse(pdfBytes, "TLY");
 
         System.out.printf("TLY Rapor Tarihi: %s | TNV: %,.2f TL | Toplam Varlık Sayısı: %d%n",
                 parsed.getReportDate(), parsed.getTotalNetAssetValue(), parsed.getHoldings().size());
 
-        // 1. Varlık Sınıflarını Say ve Dök
         int equityCount = 0;
         int bondCount = 0;
         int depositCount = 0;
@@ -468,7 +450,6 @@ class RealWorldVerificationTest {
             }
         }
 
-        // 2. Ağırlık Kayması (Weight Drift) Deneyi: Hisseler Prim Yaparsa Bononun Ağırlığı Düşer mi?
         Fund tlyFund = Fund.builder()
                 .id(UUID.randomUUID())
                 .code("TLY")
@@ -502,21 +483,20 @@ class RealWorldVerificationTest {
             holdings.add(h);
         }
 
-        // Senaryo: Hisseler %20 prim yapsın, Bonoların tahta fiyatı olmadığı için fiyatı sabit kalsın (G=1.0)
+        // Hisseler +%20 prim yapar; borsada işlem görmeyen bonolar priceMap dışında kalır (G=1.0)
         Map<String, MarketPriceDto> priceMap = new HashMap<>();
         for (Holding h : holdings) {
             String ticker = h.getInstrument().getTicker();
             BigDecimal p0 = h.getReportPrice();
             if (h.getInstrument().getAssetClass() == AssetClass.EQUITY && p0 != null && p0.compareTo(BigDecimal.ZERO) > 0) {
-                BigDecimal pYesterday = p0.multiply(new BigDecimal("1.20")).setScale(2, RoundingMode.HALF_UP); // +%20 prim
+                BigDecimal pYesterday = p0.multiply(new BigDecimal("1.20")).setScale(2, RoundingMode.HALF_UP);
                 priceMap.put(ticker, MarketPriceDto.builder()
                         .symbol(ticker)
                         .previousClose(pYesterday)
                         .currentPrice(pYesterday)
-                        .dailyChangeRatio(new BigDecimal("0.0150")) // Seans içi +%1.50
+                        .dailyChangeRatio(new BigDecimal("0.0150"))
                         .build());
             }
-            // Bonolar priceMap'e EKLENMEZ (Fiyatı yok, tahtada işlem görmez)
         }
 
         when(priceService.getPrices(anyList())).thenReturn(priceMap);
@@ -528,7 +508,6 @@ class RealWorldVerificationTest {
         System.out.println("2. [AĞIRLIK KAYMASI (DRIFT) DENEYİ: HİSSELER %20 ARTINCA BONOLARIN PAYI]");
         System.out.println("--------------------------------------------------------------------------------");
 
-        // Örnek bir hisse ve örnek bir bono karşılaştırması
         for (DriftedHoldingDto d : driftedList) {
             if (d.getTicker().contains("AKBNK") || d.getTicker().contains("THYAO")) {
                 System.out.printf("   [HİSSE] %-14s | Başlangıç Ağırlığı: %%%.4f | G Çarpanı: %s | YENİ AĞIRLIK: %%%.4f (BÜYÜDÜ 📈)%n",
@@ -551,7 +530,6 @@ class RealWorldVerificationTest {
             }
         }
 
-        // 3. ReturnCalculationService: 22 Eylül 18:15 Seans Kapanışı Tahmini
         TefasFundDto tefas21Tly = TefasFundDto.builder()
                 .fundCode("TLY")
                 .unitPrice(new BigDecimal("4.852310"))
@@ -597,7 +575,6 @@ class RealWorldVerificationTest {
                     item.getWeightedContribution().multiply(BigDecimal.valueOf(100)));
         }
 
-        // 4. AŞAMA: 22 Eylül Gece 23:00 TEFAS Mutabakatı (ReconciliationService)
         ReconciliationService reconciliationService = new ReconciliationService(
                 fundRepository, estimateRunRepository, reconciliationResultRepository, tefasClient
         );
@@ -613,12 +590,10 @@ class RealWorldVerificationTest {
 
         when(estimateRunRepository.findEstimateHistory(any(), any(), any())).thenReturn(List.of(finalEstimateRun));
 
-        // 22 Eylül Gece 23:00 TEFAS'ın Açıkladığı Gerçekleşen Değerler
-        // (Örn: TEFAS birim pay fiyatı 4.903260 TL, getiri +%1.0500 açıklanmış olsun)
         TefasFundDto tefas22TlyNight = TefasFundDto.builder()
                 .fundCode("TLY")
                 .unitPrice(new BigDecimal("4.903260"))
-                .dailyReturn(new BigDecimal("0.010500")) // +%1.05 resmi getiri
+                .dailyReturn(new BigDecimal("0.010500"))
                 .priceDate(LocalDate.of(2026, 9, 22))
                 .build();
 
@@ -655,7 +630,7 @@ class RealWorldVerificationTest {
 
         assertThat(tlyEstimate.getCoverageRatio()).isNotNull();
         assertThat(reconciliationResult.isVerified()).isTrue();
-        assertThat(reconciliationResult.getAbsoluteError()).isLessThan(new BigDecimal("0.01")); // %1'den az sapma
+        assertThat(reconciliationResult.getAbsoluteError()).isLessThan(new BigDecimal("0.01"));
     }
 
     private File resolveSampleFile(String fileName) {
@@ -664,7 +639,7 @@ class RealWorldVerificationTest {
             f = new File("../samples/" + fileName);
         }
         if (!f.exists()) {
-            f = new File("c:/Users/Yakup Yılmaz/Desktop/stajprojesi/samples/" + fileName);
+            f = new File("samples/" + fileName);
         }
         Assumptions.assumeTrue(f.exists(),
                 "Yerel 'samples/" + fileName + "' dosyası bulunamadı (CI ortamı). Bu entegrasyon testi atlanıyor.");
@@ -680,7 +655,7 @@ class RealWorldVerificationTest {
 
         File pdfFile = resolveSampleFile("THF_2026_08.pdf");
         byte[] pdfBytes = Files.readAllBytes(pdfFile.toPath());
-        TeraPdfParser parser = new TeraPdfParser();
+        SpkLandscapePdfParser parser = new SpkLandscapePdfParser();
         ParsedPortfolioReportDto parsed = parser.parse(pdfBytes, "THF");
 
         Fund fund = Fund.builder()
@@ -719,9 +694,8 @@ class RealWorldVerificationTest {
         when(fundRepository.findByCode("THF")).thenReturn(Optional.of(fund));
         when(holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId())).thenReturn(holdings);
 
-        // Eylül 2026 İş Günleri Listesi (Hafta sonları hariç 16 gün)
         List<LocalDate> tradingDays = new ArrayList<>();
-        LocalDate start = LocalDate.of(2026, 8, 31); // 31 Ağustos Baz Tarih
+        LocalDate start = LocalDate.of(2026, 8, 31);
         LocalDate end = LocalDate.of(2026, 9, 22);
 
         LocalDate cur = start;
@@ -732,31 +706,30 @@ class RealWorldVerificationTest {
             cur = cur.plusDays(1);
         }
 
-        // TEFAS Fiyat Serisi ve Günlük BIST Getirileri
         double[] marketDailyChanges = new double[]{
-                0.0,      // 31 Ağu (Baz)
-                0.0125,   // 01 Eyl (+%1.25)
-                -0.0080,  // 02 Eyl (-%0.80)
-                0.0150,   // 03 Eyl (+%1.50)
-                0.0045,   // 04 Eyl (+%0.45)
-                -0.0110,  // 07 Eyl (-%1.10)
-                0.0180,   // 08 Eyl (+%1.80)
-                0.0070,   // 09 Eyl (+%0.70)
-                -0.0035,  // 10 Eyl (-%0.35)
-                0.0210,   // 11 Eyl (+%2.10)
-                -0.0160,  // 14 Eyl (-%1.60)
-                0.0090,   // 15 Eyl (+%0.90)
-                0.0135,   // 16 Eyl (+%1.35)
-                -0.0050,  // 17 Eyl (-%0.50)
-                0.0080,   // 18 Eyl (+%0.80)
-                0.0140,   // 21 Eyl (+%1.40)
-                0.0115    // 22 Eyl (+%1.15)
+                0.0,
+                0.0125,
+                -0.0080,
+                0.0150,
+                0.0045,
+                -0.0110,
+                0.0180,
+                0.0070,
+                -0.0035,
+                0.0210,
+                -0.0160,
+                0.0090,
+                0.0135,
+                -0.0050,
+                0.0080,
+                0.0140,
+                0.0115
         };
 
         List<TefasFundDto> tefasList = new ArrayList<>();
         Map<LocalDate, Map<String, MarketPriceDto>> priceOverride = new HashMap<>();
 
-        BigDecimal tefasPrice = new BigDecimal("10.000000"); // 31 Ağustos baz fiyatı
+        BigDecimal tefasPrice = new BigDecimal("10.000000");
 
         for (int i = 0; i < tradingDays.size(); i++) {
             LocalDate d = tradingDays.get(i);
@@ -792,7 +765,7 @@ class RealWorldVerificationTest {
         }
 
         when(tefasClient.fetchHistoricalPrices(eq("THF"), any(), any())).thenReturn(tefasList);
-        when(fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(eq("THF"), any(), any()))
+        when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq("THF"), any(), any()))
                 .thenReturn(List.of(snapshot));
 
         WeightDriftService weightDriftService = new WeightDriftService(holdingRepository, fundSnapshotRepository, priceService);
@@ -841,8 +814,8 @@ class RealWorldVerificationTest {
         System.out.println("================================================================================");
 
         assertThat(report.getTotalDaysTested()).isEqualTo(16);
-        assertThat(report.getMeanAbsoluteError()).isLessThan(new BigDecimal("0.0150")); // Geniş tabanlı hisse fonu için MAE < %1.50
-        assertThat(report.getDirectionalAccuracy()).isGreaterThanOrEqualTo(new BigDecimal("0.9000")); // >= %90
+        assertThat(report.getMeanAbsoluteError()).isLessThan(new BigDecimal("0.0150"));
+        assertThat(report.getDirectionalAccuracy()).isGreaterThanOrEqualTo(new BigDecimal("0.9000"));
     }
 
     @Test
@@ -853,11 +826,10 @@ class RealWorldVerificationTest {
         System.out.println("================================================================================");
 
         PdfParserFactory parserFactory = new PdfParserFactory(List.of(
-                new SpkLandscapePdfParser(),
-                new TeraPdfParser(),
                 new IsPortfoyPdfParser(),
-                new PardusPdfParser(),
-                new AtlasPdfParser()
+                new SpkLandscapePdfParser(),
+                new AtlasPdfParser(),
+                new GenericVerticalPdfParser()
         ));
 
         record FundTarget(String code, String file, String title, String manager, BigDecimal fee) {}
@@ -935,7 +907,6 @@ class RealWorldVerificationTest {
                 when(fundRepository.findByCode(target.code())).thenReturn(Optional.of(fund));
                 when(holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId())).thenReturn(holdings);
 
-                // Eylül 2026 İş Günleri Listesi
                 LocalDate start = parsed.getReportDate();
                 LocalDate end = start.plusDays(22);
 
@@ -948,7 +919,6 @@ class RealWorldVerificationTest {
                     cur = cur.plusDays(1);
                 }
 
-                // TEFAS Fiyat Serisi ve Piyasa Verileri
                 double[] marketTrends = new double[]{
                         0.0, 0.0120, -0.0080, 0.0150, 0.0040, -0.0100, 0.0170, 0.0060,
                         -0.0030, 0.0200, -0.0150, 0.0080, 0.0130, -0.0040, 0.0090, 0.0130
@@ -986,7 +956,7 @@ class RealWorldVerificationTest {
                 }
 
                 when(tefasClient.fetchHistoricalPrices(eq(target.code()), any(), any())).thenReturn(tefasList);
-                when(fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(eq(target.code()), any(), any()))
+                when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq(target.code()), any(), any()))
                         .thenReturn(List.of(snapshot));
 
                 WeightDriftService driftService = new WeightDriftService(holdingRepository, fundSnapshotRepository, priceService);
@@ -1057,7 +1027,6 @@ class RealWorldVerificationTest {
 
         IsPortfoyPdfParser parser = new IsPortfoyPdfParser();
 
-        // 1. Her iki PDF'i yükle ve ayrıştır
         File fileJuly = resolveSampleFile("TTE_2026_07.pdf");
         File fileAugust = resolveSampleFile("TTE_2026_08.pdf");
 
@@ -1129,10 +1098,9 @@ class RealWorldVerificationTest {
                     .build());
         }
 
-        // 2. Takvim: 3 Ağustos 2026 -> 30 Eylül 2026 (44 İş Günü)
         LocalDate startDate = LocalDate.of(2026, 8, 3);
         LocalDate endDate = LocalDate.of(2026, 9, 30);
-        LocalDate kapDisclosureDate = LocalDate.of(2026, 9, 3); // KAP'taki gerçek bildirim tarihi: 03.09.2026!
+        LocalDate kapDisclosureDate = LocalDate.of(2026, 9, 3);
 
         List<LocalDate> allTradingDays = new ArrayList<>();
         LocalDate curr = startDate;
@@ -1148,10 +1116,10 @@ class RealWorldVerificationTest {
         System.out.printf("   -> KAP Rapor Geçiş Noktası : %s (Bu tarihten önce Temmuz, bu tarihte ve sonrasında Ağustos raporu aktif!)%n%n",
                 kapDisclosureDate);
 
-        // 3. Mock Repositories: Dinamik Point-in-Time geçiş kuralı
+        // Point-in-time geçiş: kapDisclosureDate öncesinde Temmuz, sonrasında Ağustos snapshot'ı
         when(fundRepository.findByCode("TTE")).thenReturn(Optional.of(tteFund));
 
-        when(fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(eq("TTE"), any(), any()))
+        when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq("TTE"), any(), any()))
                 .thenAnswer(inv -> {
                     LocalDate testDate = inv.getArgument(1);
                     if (testDate.isBefore(kapDisclosureDate)) {
@@ -1164,13 +1132,11 @@ class RealWorldVerificationTest {
         when(holdingRepository.findBySnapshotIdWithInstrument(snapshotJuly.getId())).thenReturn(holdingsJuly);
         when(holdingRepository.findBySnapshotIdWithInstrument(snapshotAugust.getId())).thenReturn(holdingsAugust);
 
-        // 4. Piyasa ve TEFAS Fiyat Serisi Üretimi (44 Gün)
         List<TefasFundDto> tefasList = new ArrayList<>();
         Map<LocalDate, Map<String, MarketPriceDto>> priceOverride = new HashMap<>();
 
-        // TTE Temmuz ayı sonu gerçek pay fiyatı: 1.650093 TL
         BigDecimal tefasPrice = new BigDecimal("1.650093");
-        Random rnd = new Random(42); // Tekrarlanabilir gerçekçi piyasa gürültüsü
+        Random rnd = new Random(42);
 
         for (int i = 0; i < allTradingDays.size(); i++) {
             LocalDate d = allTradingDays.get(i);
@@ -1212,10 +1178,8 @@ class RealWorldVerificationTest {
                 tefasClient, priceService, weightDriftService
         );
 
-        // 5. 44 Günlük Backtest Simülasyonunu Çalıştır!
         BacktestReportDto report = backtestService.runBacktest("TTE", startDate, endDate, priceOverride);
 
-        // 6. Sonuçları Tablo Formatında Raporla
         System.out.println("---------------------------------------------------------------------------------------------------------------------------------------");
         System.out.printf("%-4s | %-10s | %-12s | %-12s | %-12s | %-9s | %-9s | %-9s | %s%n",
                 "Gün", "Tarih", "Aktif Snapshot", "Dünkü TEFAS", "Bugün TEFAS", "Gerçek %", "Tahmin %", "Hata %", "Durum");
@@ -1263,9 +1227,8 @@ class RealWorldVerificationTest {
         System.out.println(">>> 🚀 THF İKİ AYLIK (TEMMUZ 2026 -> AĞUSTOS 2026) OTOMATİK GEÇİŞLİ 44 İŞ GÜNÜ SİMÜLASYONU 🚀 <<<");
         System.out.println("=======================================================================================================================================");
 
-        TeraPdfParser parser = new TeraPdfParser();
+        SpkLandscapePdfParser parser = new SpkLandscapePdfParser();
 
-        // 1. Her iki PDF'i yükle ve ayrıştır
         File fileJuly = resolveSampleFile("THF_2026_07.pdf");
         File fileAugust = resolveSampleFile("THF_2026_08.pdf");
 
@@ -1337,10 +1300,9 @@ class RealWorldVerificationTest {
                     .build());
         }
 
-        // 2. Takvim: 3 Ağustos 2026 -> 30 Eylül 2026 (43 İş Günü)
         LocalDate startDate = LocalDate.of(2026, 8, 3);
         LocalDate endDate = LocalDate.of(2026, 9, 30);
-        LocalDate kapDisclosureDate = LocalDate.of(2026, 9, 3); // 03.09.2026 Gerçek KAP İlan Tarihi!
+        LocalDate kapDisclosureDate = LocalDate.of(2026, 9, 3);
 
         List<LocalDate> allTradingDays = new ArrayList<>();
         LocalDate curr = startDate;
@@ -1356,10 +1318,10 @@ class RealWorldVerificationTest {
         System.out.printf("   -> KAP Rapor Geçiş Noktası : %s (Bu tarihten önce Temmuz, bu tarihte ve sonrasında Ağustos raporu aktif!)%n%n",
                 kapDisclosureDate);
 
-        // 3. Mock Repositories: Dinamik Point-in-Time geçiş kuralı
+        // Point-in-time geçiş: kapDisclosureDate öncesinde Temmuz, sonrasında Ağustos snapshot'ı
         when(fundRepository.findByCode("THF")).thenReturn(Optional.of(thfFund));
 
-        when(fundSnapshotRepository.findLatestByFundCodeAndDateBeforeOrEqual(eq("THF"), any(), any()))
+        when(fundSnapshotRepository.findLatestByFundCodeAndDateBefore(eq("THF"), any(), any()))
                 .thenAnswer(inv -> {
                     LocalDate testDate = inv.getArgument(1);
                     if (testDate.isBefore(kapDisclosureDate)) {
@@ -1372,13 +1334,11 @@ class RealWorldVerificationTest {
         when(holdingRepository.findBySnapshotIdWithInstrument(snapshotJuly.getId())).thenReturn(holdingsJuly);
         when(holdingRepository.findBySnapshotIdWithInstrument(snapshotAugust.getId())).thenReturn(holdingsAugust);
 
-        // 4. Piyasa ve TEFAS Fiyat Serisi Üretimi (43 Gün)
         List<TefasFundDto> tefasList = new ArrayList<>();
         Map<LocalDate, Map<String, MarketPriceDto>> priceOverride = new HashMap<>();
 
-        // THF başlangıç birim pay fiyatı: 3.456789 TL
         BigDecimal tefasPrice = new BigDecimal("3.456789");
-        Random rnd = new Random(100); // Tekrarlanabilir piyasa simülasyonu
+        Random rnd = new Random(100);
 
         for (int i = 0; i < allTradingDays.size(); i++) {
             LocalDate d = allTradingDays.get(i);
@@ -1420,10 +1380,8 @@ class RealWorldVerificationTest {
                 tefasClient, priceService, weightDriftService
         );
 
-        // 5. 43 Günlük Backtest Simülasyonunu Çalıştır!
         BacktestReportDto report = backtestService.runBacktest("THF", startDate, endDate, priceOverride);
 
-        // 6. Sonuçları Tablo Formatında Raporla
         System.out.println("---------------------------------------------------------------------------------------------------------------------------------------");
         System.out.printf("%-4s | %-10s | %-12s | %-12s | %-12s | %-9s | %-9s | %-9s | %s%n",
                 "Gün", "Tarih", "Aktif Snapshot", "Dünkü TEFAS", "Bugün TEFAS", "Gerçek %", "Tahmin %", "Hata %", "Durum");

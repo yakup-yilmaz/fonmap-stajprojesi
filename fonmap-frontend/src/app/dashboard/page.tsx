@@ -1,22 +1,33 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import {
-  Activity,
   Search,
-  Filter,
   RefreshCw,
-  TrendingUp,
   ShieldCheck,
   Clock,
-  Layers,
   Lock,
   Sparkles,
 } from 'lucide-react';
 import FundCard from '@/components/FundCard';
 import FundQuickModal from '@/components/FundQuickModal';
-import { fetchLatestEstimates, formatCalculationTime, isMarketOpen } from '@/lib/api';
+import { fetchLatestEstimates, isMarketOpen } from '@/lib/api';
 import { EstimateResult } from '@/types/fonmap';
+
+interface RefreshFeedbackState {
+  message: string;
+  isError: boolean;
+}
+
+function formatIstanbulTime(date: Date = new Date()): string {
+  return date.toLocaleTimeString('tr-TR', {
+    timeZone: 'Europe/Istanbul',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
 export default function DashboardPage() {
   const [estimates, setEstimates] = useState<EstimateResult[]>([]);
@@ -26,102 +37,155 @@ export default function DashboardPage() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
 
-  // Otonom 60 saniye geri sayım sayacı
+  // SSR hydration-safe nötr başlangıç değerleri
   const [countdown, setCountdown] = useState<number>(60);
-  const [lastUpdated, setLastUpdated] = useState<string>(() =>
-    new Date().toLocaleTimeString('tr-TR', {
-      hour: '2-digit',
-      minute: '2-digit',
+  const [lastUpdated, setLastUpdated] = useState<string>('--:--:--');
+  const [refreshFeedback, setRefreshFeedback] = useState<RefreshFeedbackState | null>(null);
+  const [isMarketActive, setIsMarketActive] = useState<boolean>(false);
 
-      second: '2-digit',
-    })
-  );
-  const [refreshFeedback, setRefreshFeedback] = useState<string | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const isLoadingRef = useRef<boolean>(false);
+  const countdownRef = useRef<number>(60);
+  const feedbackTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [isMarketActive, setIsMarketActive] = useState<boolean>(() => isMarketOpen());
-
-  const loadData = useCallback(async (force: boolean = false) => {
-    try {
-      setLoading(true);
-      if (force) {
-        setRefreshFeedback('Piyasa verileri sorgulanıyor...');
-      }
-      const data = await fetchLatestEstimates(force);
-      setLoadError(false);
-      if (data && data.length > 0) {
-        setEstimates(data);
-      }
-      // Yalnızca başarılı ağ yanıtında güncelleme zaman damgası tazelenir
-      const nowStr = new Date().toLocaleTimeString('tr-TR', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-      setLastUpdated(nowStr);
-      if (force) {
-        setRefreshFeedback(`✓ Güncellendi (${nowStr})`);
-        setTimeout(() => setRefreshFeedback(null), 3000);
-      }
-    } catch (err) {
-      console.warn('Veri yüklenemedi:', err);
-      // Hata durumunda lastUpdated ŞU AN olarak güncellenmez; veri bayatlığı kullanıcıdan gizlenmez
-      setLoadError(true);
-      setRefreshFeedback('⚠️ Veri sunucudan alınamadı, canlı akış kesildi');
-      if (force) {
-        setTimeout(() => setRefreshFeedback(null), 5000);
-      }
-    } finally {
-      setLoading(false);
-      setCountdown(60); // Sayacı sıfırla
+  const clearFeedbackTimer = useCallback(() => {
+    if (feedbackTimeoutRef.current) {
+      clearTimeout(feedbackTimeoutRef.current);
+      feedbackTimeoutRef.current = null;
     }
   }, []);
 
-  // 1. Sayfa ilk açıldığında veriyi yükle
+  const scheduleFeedbackClear = useCallback(
+    (delayMs: number) => {
+      clearFeedbackTimer();
+      feedbackTimeoutRef.current = setTimeout(() => {
+        if (isMountedRef.current) {
+          setRefreshFeedback(null);
+        }
+        feedbackTimeoutRef.current = null;
+      }, delayMs);
+    },
+    [clearFeedbackTimer]
+  );
+
+  const loadData = useCallback(
+    async (force: boolean = false) => {
+      isLoadingRef.current = true;
+      clearFeedbackTimer();
+      try {
+        setLoading(true);
+        if (force) {
+          setRefreshFeedback({
+            message: 'Piyasa verileri sorgulanıyor...',
+            isError: false,
+          });
+        }
+        const data = await fetchLatestEstimates(force);
+        if (!isMountedRef.current) return;
+
+        setLoadError(false);
+        setEstimates(Array.isArray(data) ? data : []);
+
+        // Yalnızca başarılı ağ yanıtında güncelleme zaman damgası TSİ ile tazelenir
+        const nowStr = formatIstanbulTime();
+        setLastUpdated(nowStr);
+        if (force) {
+          setRefreshFeedback({
+            message: `✓ Güncellendi (${nowStr})`,
+            isError: false,
+          });
+          scheduleFeedbackClear(3000);
+        } else {
+          setRefreshFeedback(null);
+        }
+      } catch (err) {
+        console.warn('Veri yüklenemedi:', err);
+        if (!isMountedRef.current) return;
+        // Hata durumunda lastUpdated güncellenmez; veri bayatlığı kullanıcıdan gizlenmez
+        setLoadError(true);
+        setRefreshFeedback({
+          message: '⚠️ Veri sunucudan alınamadı, canlı akış kesildi',
+          isError: true,
+        });
+        if (force) {
+          scheduleFeedbackClear(5000);
+        }
+      } finally {
+        isLoadingRef.current = false;
+        countdownRef.current = 60;
+        if (isMountedRef.current) {
+          setLoading(false);
+          setCountdown(60);
+        }
+      }
+    },
+    [clearFeedbackTimer, scheduleFeedbackClear]
+  );
+
+  // Yaşam döngüsü temizliği (StrictMode uyumlu)
   useEffect(() => {
-    loadData();
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      clearFeedbackTimer();
+    };
+  }, [clearFeedbackTimer]);
+
+  // İlk yüklemeyi StrictMode ve React 19 effect kuralıyla uyumlu zamanla
+  useEffect(() => {
+    const initFetch = setTimeout(() => {
+      void loadData();
+    }, 0);
+    return () => clearTimeout(initFetch);
   }, [loadData]);
 
-  // 2. DİNAMİK SEANS ZAMANLAYICISI:
-  // Sayfa seans öncesinde (09:50) açılsa bile zamanlayıcı seans açıldığında (09:55) otomatik başlar.
-  // Seans kapandığında (18:10) arka planda gereksiz istek atılması otomatik durur.
+  // Seans açıkken (09:55-18:10 TSİ) 60 saniyede bir yeniler; kapandığında durur
   useEffect(() => {
+    const syncMarketStatus = () => {
+      setIsMarketActive(isMarketOpen());
+    };
+    const initMarketTimer = setTimeout(syncMarketStatus, 0);
+
     const interval = setInterval(() => {
       const openNow = isMarketOpen();
       setIsMarketActive(openNow);
 
-      if (openNow) {
-        setCountdown((prev) => {
-          if (prev <= 1) {
-            loadData();
-            return 60;
-          }
-          return prev - 1;
-        });
+      if (openNow && !isLoadingRef.current) {
+        if (countdownRef.current <= 1) {
+          countdownRef.current = 60;
+          setCountdown(60);
+          void loadData();
+        } else {
+          countdownRef.current -= 1;
+          setCountdown(countdownRef.current);
+        }
       }
     }, 1000);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearTimeout(initMarketTimer);
+      clearInterval(interval);
+    };
   }, [loadData]);
 
-  // Kategori ayrımı yardımcı fonksiyonları
   const isEquity = (f: EstimateResult) =>
     f.fundCode === 'THF' ||
     f.fundCode === 'KHA' ||
     f.fundCode === 'TI2' ||
     f.fundCode === 'KH1' ||
-    f.fundTitle.toLowerCase().includes('hisse');
+    (f.fundTitle || '').toLowerCase().includes('hisse');
 
   const isTech = (f: EstimateResult) =>
     f.fundCode === 'TTE' ||
     f.fundCode === 'ICZ' ||
-    f.fundTitle.toLowerCase().includes('teknoloji');
+    (f.fundTitle || '').toLowerCase().includes('teknoloji');
 
-  // Filtreleme mantığı
   const filteredEstimates = estimates.filter((fund) => {
+    const query = searchQuery.toLowerCase();
     const matchesSearch =
-      fund.fundCode.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      fund.fundTitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      fund.manager.toLowerCase().includes(searchQuery.toLowerCase());
+      fund.fundCode.toLowerCase().includes(query) ||
+      (fund.fundTitle || '').toLowerCase().includes(query) ||
+      (fund.manager || '').toLowerCase().includes(query);
 
     if (!matchesSearch) return false;
 
@@ -138,15 +202,13 @@ export default function DashboardPage() {
     return true;
   });
 
-  // Dinamik Kategori Sayıları
   const totalCount = estimates.length;
   const equityCount = estimates.filter(isEquity).length;
   const techCount = estimates.filter(isTech).length;
-  const freeCount = Math.max(0, totalCount - equityCount - techCount);
+  const freeCount = estimates.filter((f) => !isEquity(f) && !isTech(f)).length;
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      {/* ÜST BİLGİ VE OTONOM GERİ SAYIM BAŞLIĞI */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
         <div>
           <div className="flex items-center gap-2 mb-1.5">
@@ -164,7 +226,6 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        {/* SEANS DURUMU & OTONOM GÖSTERGE */}
         <div className="flex items-center gap-3 self-start md:self-auto">
           <div className="flex items-center gap-2.5 rounded-xl border border-slate-700/80 bg-slate-900/90 px-4 py-2.5 shadow-lg backdrop-blur-md">
             <div className="relative flex h-8 w-8 items-center justify-center">
@@ -205,18 +266,23 @@ export default function DashboardPage() {
                     : `18:10 Seans Kapanışı • Son Veri: ${lastUpdated}`}
                 </p>
                 {refreshFeedback && (
-                  <span className="font-mono text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
-                    {refreshFeedback}
+                  <span
+                    className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                      refreshFeedback.isError
+                        ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                        : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400'
+                    }`}
+                  >
+                    {refreshFeedback.message}
                   </span>
                 )}
               </div>
             </div>
 
-            {/* Manuel Yenile Butonu */}
             <button
               onClick={() => loadData(true)}
               disabled={loading}
-              title={isMarketOpen() ? 'Şimdi Yenile (Piyasayı Canlı Sorgula)' : 'Kapanış Verilerini Yeniden Doğrula'}
+              title={isMarketActive ? 'Şimdi Yenile (Piyasayı Canlı Sorgula)' : 'Kapanış Verilerini Yeniden Doğrula'}
               className="ml-2 flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 hover:text-white transition-all active:scale-95 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-emerald-400' : 'text-slate-400'}`} />
@@ -226,9 +292,7 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* ARAMA VE KATEGORİ FİLTRELEME ÇUBUĞU */}
       <div className="mb-8 flex flex-col sm:flex-row items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/40 p-3 backdrop-blur-md">
-        {/* Arama Kutusu */}
         <div className="relative w-full sm:w-80">
           <Search className="absolute left-3.5 top-2.5 h-4 w-4 text-slate-400" />
           <input
@@ -240,7 +304,6 @@ export default function DashboardPage() {
           />
         </div>
 
-        {/* Kategori Hapları — 7 Fonun Matematiksel Ayrımı (2 + 1 + 4 = 7) */}
         <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0">
           <button
             onClick={() => setSelectedCategory('ALL')}
@@ -249,7 +312,7 @@ export default function DashboardPage() {
                 : 'text-slate-400 hover:bg-slate-800 hover:text-white'
               }`}
           >
-            Tüm Fonlar ({totalCount > 0 ? totalCount : 7})
+            Tüm Fonlar ({totalCount})
           </button>
           <button
             onClick={() => setSelectedCategory('EQUITY')}
@@ -281,10 +344,24 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* KARTLAR IZGARASI */}
+      {loadError && estimates.length > 0 && (
+        <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          <span>
+            ⚠️ Sunucu ile canlı bağlantı kurulamadı. Ekrandaki veriler son başarılı güncellemeye ({lastUpdated}) aittir.
+          </span>
+          <button
+            onClick={() => loadData(true)}
+            disabled={loading}
+            className="self-start sm:self-auto shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 font-semibold text-rose-200 hover:bg-rose-500/25 transition-colors disabled:opacity-50"
+          >
+            Tekrar Dene
+          </button>
+        </div>
+      )}
+
       {loading && estimates.length === 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {[1, 2, 3, 4, 5, 6, 7].map((i) => (
+          {[1, 2, 3, 4, 5, 6].map((i) => (
             <div
               key={i}
               className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg backdrop-blur-md animate-pulse space-y-4"
@@ -337,10 +414,19 @@ export default function DashboardPage() {
             FONMAP Canlı Takip Masasına Hoş Geldiniz
           </h3>
           <p className="text-sm text-slate-300 leading-relaxed mb-6">
-            Sistem tamamen dinamik olup harici yapay/mock veri içermez. Sağ üstteki{' '}
-            <strong className="text-emerald-400 font-semibold">+ Fon Ekle</strong> butonuna tıklayarak
-            TEFAS ve KAP'tan dilediğiniz fonun portföy dağılım raporunu anında canlı olarak sisteme bağlayabilirsiniz.
+            Sistem tamamen dinamik olup harici yapay/mock veri içermez. Yönetim Portalı
+            üzerinden TEFAS ve KAP&apos;tan dilediğiniz fonun portföy dağılım raporunu anında
+            canlı olarak sisteme bağlayabilirsiniz.
           </p>
+          <div className="mb-6">
+            <Link
+              href="/admin"
+              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition-all hover:from-emerald-400 hover:to-teal-500"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>Yönetim Portalından Fon Ekle</span>
+            </Link>
+          </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <span className="text-xs text-slate-400 font-medium">Hemen ekleyebileceğiniz popüler fonlar:</span>
             <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-mono text-emerald-300">TTE</span>
@@ -349,12 +435,26 @@ export default function DashboardPage() {
             <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-mono text-purple-300">ICZ</span>
           </div>
         </div>
+      ) : loadError && estimates.length === 0 ? (
+        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-12 text-center text-rose-300">
+          <p className="text-sm font-semibold">
+            Sunucuya ulaşılamadı. Canlı fon tahminleri şu anda alınamıyor.
+          </p>
+          <p className="text-xs text-rose-300/80 mt-1">
+            Bağlantınızı kontrol edip yeniden sorgulamayı deneyebilirsiniz.
+          </p>
+          <button
+            onClick={() => loadData(true)}
+            disabled={loading}
+            className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/20 px-4 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 transition-colors disabled:opacity-50"
+          >
+            Tekrar Dene
+          </button>
+        </div>
       ) : (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/30 p-12 text-center">
           <p className="text-sm font-semibold text-slate-300">
-            {loadError && estimates.length === 0
-              ? 'Sunucuya ulaşılamadı. Veriler alınamıyor.'
-              : 'Aramanıza uygun fon bulunamadı.'}
+            Aramanıza uygun fon bulunamadı.
           </p>
           <p className="text-xs text-slate-500 mt-1">
             Lütfen arama teriminizi değiştirin veya filtreyi sıfırlayın.
@@ -371,7 +471,6 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* HIZLI RÖNTGEN / TOP 5 MODALI */}
       <FundQuickModal
         estimate={selectedFund}
         onClose={() => setSelectedFund(null)}

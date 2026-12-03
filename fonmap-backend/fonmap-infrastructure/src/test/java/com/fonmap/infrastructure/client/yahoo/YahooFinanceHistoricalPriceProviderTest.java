@@ -3,6 +3,7 @@ package com.fonmap.infrastructure.client.yahoo;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -109,6 +110,7 @@ class YahooFinanceHistoricalPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Canlı Yahoo Finance API'sinden THYAO için tarihsel kapanış serisi çekilebilmeli")
     void shouldFetchLiveHistoricalClosesFromYahoo() {
         LocalDate start = LocalDate.of(2024, 9, 2);
@@ -138,6 +140,7 @@ class YahooFinanceHistoricalPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("Toplu tarihsel çekim (Batch) birden fazla hisseyi paralel çekebilmeli")
     void shouldFetchBatchHistoricalCloses() {
         LocalDate start = LocalDate.of(2024, 9, 2);

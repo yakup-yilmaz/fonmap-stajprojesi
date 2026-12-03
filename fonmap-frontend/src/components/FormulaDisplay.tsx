@@ -9,10 +9,8 @@ interface FormulaDisplayProps {
 
 export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
   if (formulaId === 0) {
-    // 1. Seans İçi Net Tahmini Getiri
     return (
       <div className="space-y-6">
-        {/* Formül Kartı */}
         <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-6 shadow-inner">
           <div className="flex items-center justify-between mb-4">
             <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
@@ -24,7 +22,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
             </span>
           </div>
 
-          {/* Okunabilir Tipografik Formül */}
           <div className="flex flex-wrap items-center justify-center gap-3 py-4 text-white font-mono text-base sm:text-xl font-bold bg-slate-950/80 rounded-xl border border-slate-800 p-4 overflow-x-auto">
             <span className="text-emerald-400 font-extrabold text-lg sm:text-2xl">
               R<sub className="text-xs text-emerald-300">fon</sub>(t)
@@ -47,7 +44,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
 
             <span className="text-rose-400 text-xl font-sans">−</span>
 
-            {/* Kesir Yapısı (Gider Payı) */}
             <div className="inline-flex flex-col items-center justify-center text-xs sm:text-sm">
               <span className="text-rose-300 pb-0.5 px-2">
                 Yıllık Yönetim Ücreti
@@ -60,29 +56,28 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
           </div>
         </div>
 
-        {/* Değişken Açıklamaları */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <div className="flex items-center gap-2 mb-1">
               <span className="font-mono font-bold text-xs text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
-                w_i(t)
+                w<sub>i</sub>(t)
               </span>
               <span className="text-xs font-semibold text-white">Güncel Ağırlık</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              Varlığın seans başında sabah 09:50'de kilitlenen dünkü kapanışa göre düzeltilmiş portföy payı (Örn: %17.35 THYAO).
+              Varlığın seans başında sabah 09:50&apos;de kilitlenen dünkü kapanışa göre düzeltilmiş portföy payı.
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <div className="flex items-center gap-2 mb-1">
               <span className="font-mono font-bold text-xs text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded">
-                r_i(t)
+                r<sub>i</sub>(t)
               </span>
               <span className="text-xs font-semibold text-white">Anlık Getiri</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              BIST tahtasındaki dünkü kapanış fiyatına göre hesaplanan canlı seans içi getiri yüzdesi (Örn: +%2.40).
+              BIST tahtasındaki dünkü kapanış fiyatına göre hesaplanan canlı seans içi getiri yüzdesi.
             </p>
           </div>
 
@@ -103,7 +98,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
   }
 
   if (formulaId === 1) {
-    // 2. Ağırlık Kayması (Weight Drift)
     return (
       <div className="space-y-6">
         <div className="rounded-2xl border border-blue-500/30 bg-blue-500/5 p-6 shadow-inner">
@@ -117,7 +111,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
             </span>
           </div>
 
-          {/* Okunabilir Tipografik Formül */}
           <div className="flex flex-wrap items-center justify-center gap-4 py-4 text-white font-mono text-base sm:text-xl font-bold bg-slate-950/80 rounded-xl border border-slate-800 p-4 overflow-x-auto">
             <span className="text-blue-400 font-extrabold text-lg sm:text-2xl">
               w<sub className="text-xs text-blue-300">i</sub>(t)
@@ -125,9 +118,7 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
 
             <span className="text-slate-500 text-xl font-sans">=</span>
 
-            {/* Büyük Ana Kesir */}
             <div className="inline-flex flex-col items-center justify-center text-xs sm:text-sm">
-              {/* Pay */}
               <div className="flex items-center gap-2 pb-1.5 px-3">
                 <span className="text-white">
                   w<sub className="text-blue-400">i</sub>(t₀)
@@ -140,10 +131,8 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
                 </div>
               </div>
 
-              {/* Kesir Çizgisi */}
               <span className="w-full border-t-2 border-blue-400/80 my-1" />
 
-              {/* Payda: Normalizasyon Toplamı */}
               <div className="flex items-center gap-1.5 pt-1.5 px-3 text-slate-300">
                 <span className="text-xl sm:text-2xl text-blue-400 font-serif leading-none">
                   ∑
@@ -157,20 +146,19 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
           </div>
         </div>
 
-        {/* Değişken Açıklamaları */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <span className="font-mono font-bold text-xs text-blue-400 block mb-1">
               t₀ (Rapor Tarihi)
             </span>
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              KAP'ta yayımlanan son resmi portföy dağılım raporunun referans günüdür (Genellikle ayın son iş günü).
+              KAP&apos;ta yayımlanan son resmi portföy dağılım raporunun referans günüdür (Genellikle ayın son iş günü).
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <span className="font-mono font-bold text-xs text-emerald-400 block mb-1">
-              P_i(t−1) (Dünkü Kapanış)
+              P<sub>i</sub>(t−1) (Dünkü Kapanış)
             </span>
             <p className="text-[11px] text-slate-400 leading-relaxed">
               Dün akşam borsa kapandığında oluşan resmi uzlaşma fiyatıdır. Değeri artan hissenin portföydeki payı kendiliğinden büyür.
@@ -191,7 +179,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
   }
 
   if (formulaId === 2) {
-    // 3. Kapsama Oranı & Güven Skoru
     return (
       <div className="space-y-6">
         <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-6 shadow-inner">
@@ -205,7 +192,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
             </span>
           </div>
 
-          {/* Okunabilir Tipografik Formül */}
           <div className="flex flex-wrap items-center justify-center gap-4 py-4 text-white font-mono text-base sm:text-xl font-bold bg-slate-950/80 rounded-xl border border-slate-800 p-4 overflow-x-auto">
             <span className="text-amber-400 font-extrabold text-lg sm:text-2xl">
               Kapsama Oranı (%)
@@ -227,7 +213,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
           </div>
         </div>
 
-        {/* 3 Kademeli Güven Skoru */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
             <div className="flex items-center gap-2 mb-1">
@@ -269,7 +254,6 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
     );
   }
 
-  // 4. Ekonometrik Hata Doğrulama (MAE & RMSE)
   return (
     <div className="space-y-6">
       <div className="rounded-2xl border border-purple-500/30 bg-purple-500/5 p-6 shadow-inner">
@@ -283,9 +267,7 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
           </span>
         </div>
 
-        {/* İki Formül Yan Yana */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* MAE Kutusu */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-center">
             <span className="text-xs font-bold text-purple-300 block mb-2 font-mono">
               1. MAE (Mean Absolute Error)
@@ -299,11 +281,10 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-2">
-              Modelin ortalama mutlak sapma puanıdır (THF için gerçekleşen: <strong>%0.168</strong>).
+              Model tahminleri ile resmi TEFAS kapanış getirileri arasındaki ortalama mutlak sapmayı ölçer; değer sıfıra yaklaştıkça tahmin hassasiyeti yükselir.
             </p>
           </div>
 
-          {/* RMSE Kutusu */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-center">
             <span className="text-xs font-bold text-teal-300 block mb-2 font-mono">
               2. RMSE (Root Mean Squared Error)
@@ -318,21 +299,20 @@ export default function FormulaDisplay({ formulaId }: FormulaDisplayProps) {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-2">
-              Büyük sapmaları ve anomali günlerini daha sert cezalandıran volatilite metriği (THF: <strong>%0.184</strong>).
+              Sapmaların karesini aldığı için yüksek hata ve anomali günlerini MAE&apos;ye göre daha belirgin biçimde cezalandıran tutarlılık metriğidir.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Şartname Başarı Kriterleri */}
       <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-300 flex items-start gap-3">
         <AlertCircle className="h-5 w-5 text-purple-400 shrink-0 mt-0.5" />
         <div>
           <span className="font-bold text-white block mb-0.5">
-            Şartname Bölüm 10.6 Ekonometrik Başarı Kuralı:
+            Ekonometrik Doğrulama &amp; Tolerans Kriterleri:
           </span>
           <p className="text-slate-400 leading-relaxed text-[11px]">
-            Hisse senedi fonlarında <strong>MAE ≤ %0.20 (20 baz puan)</strong> kusursuz, <strong>%0.50</strong> altı ise borsa seans içi dinamik ağırlık kaymaları ve kapanış karanlık oda eşleşmeleri sebebiyle istatistiki kabul edilebilir tolerans aralığı olarak değerlendirilir. Günlük tahmin sapmaları her seans TEFAS gerçekleşmeleriyle çapraz doğrulanarak backtest karnesine işlenir.
+            Hisse senedi fonlarında <strong>MAE ≤ %0.20 (20 baz puan)</strong> kusursuz, <strong>%0.50</strong> altı ise seans içi dinamik ağırlık kaymaları ve kapanış eşleşmeleri dikkate alındığında istatistiksel kabul edilebilir tolerans aralığı olarak değerlendirilir. Her fonun gerçekleşen hata karnesi, ilgili fon detay sayfasındaki canlı backtest grafiğinden takip edilir.
           </p>
         </div>
       </div>

@@ -5,27 +5,22 @@ import {
   X,
   Plus,
   Sparkles,
-  Building2,
-  Percent,
   Check,
   Loader2,
   Eye,
   ShieldCheck,
-  AlertTriangle,
-  PieChart,
-  Layers,
   RefreshCw,
 } from 'lucide-react';
-import { createFund, triggerAutoDiscovery, previewKapReport, sniffTefasProfile } from '@/lib/api';
+import { createFund, previewKapReport, sniffTefasProfile } from '@/lib/api';
 import { PdfPreviewResponse } from '@/types/fonmap';
 
 interface NewFundModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: (newFundCode: string) => void;
+  onSuccess: (newFundCode: string, message?: string) => void;
 }
 
-function safeFormatNum(val: any, mult100: boolean = false): string {
+function safeFormatNum(val: number | string | null | undefined, mult100: boolean = false): string {
   if (val === null || val === undefined) return '0.00';
   const num = typeof val === 'number' ? val : parseFloat(val);
   if (!Number.isFinite(num)) return '0.00';
@@ -33,14 +28,26 @@ function safeFormatNum(val: any, mult100: boolean = false): string {
   return finalNum.toFixed(2);
 }
 
-export default function NewFundModal({
-  isOpen,
+export default function NewFundModal(props: NewFundModalProps) {
+  if (!props.isOpen) return null;
+  return (
+    <NewFundModalContent
+      onClose={props.onClose}
+      onSuccess={props.onSuccess}
+    />
+  );
+}
+
+function NewFundModalContent({
   onClose,
   onSuccess,
-}: NewFundModalProps) {
+}: {
+  onClose: () => void;
+  onSuccess: (newFundCode: string, message?: string) => void;
+}) {
   const [code, setCode] = useState('');
   const [title, setTitle] = useState('');
-  const [manager, setManager] = useState('Tera Portföy Yönetimi A.Ş.');
+  const [manager, setManager] = useState('');
   const [feePercent, setFeePercent] = useState('2.00');
   const [isManualFee, setIsManualFee] = useState(false);
   const [autoDiscover, setAutoDiscover] = useState(true);
@@ -49,73 +56,63 @@ export default function NewFundModal({
   const [isSniffing, setIsSniffing] = useState(false);
   const [sniffedSuccess, setSniffedSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  // Dry-Run Önizleme Durumu
   const [previewData, setPreviewData] = useState<PdfPreviewResponse | null>(null);
 
-  // Modal her açıldığında form durumunu sıfırla (Önceki fonun bilgileri kalmasın)
+  // Fon Kodu değiştiğinde debounced + iptal korumalı TEFAS künye sorgusu
   useEffect(() => {
-    if (isOpen) {
-      setCode('');
-      setTitle('');
-      setManager('');
-      setFeePercent('2.00');
-      setIsManualFee(false);
-      setAutoDiscover(true);
-      setPreviewData(null);
-      setError(null);
-      setSniffedSuccess(null);
-      setIsSniffing(false);
+    const clean = code.trim().toUpperCase();
+    if (clean.length < 3 || clean.length > 5) {
+      return;
     }
-  }, [isOpen]);
 
-  if (!isOpen) return null;
-
-  const supportedManagers = [
-    { name: 'Kuveyt Türk Portföy Yönetimi A.Ş.', description: 'Katılım & Hisse Fonları' },
-    { name: 'Tera Portföy Yönetimi A.Ş.', description: 'Hisse, Serbest & Algoritmik' },
-    { name: 'İş Portföy Yönetimi A.Ş.', description: 'Endeks & Hisse Fonları' },
-    { name: 'Ak Portföy Yönetimi A.Ş.', description: 'Teknoloji & Tematik Fonlar' },
-    { name: 'Deniz Portföy Yönetimi A.Ş.', description: 'Hisse & Değişken Fonlar' },
-    { name: 'Garanti BBVA Portföy Yönetimi A.Ş.', description: 'Hisse & Sektör Fonları' },
-    { name: 'Yapı Kredi Portföy Yönetimi A.Ş.', description: 'Koç Holding & Hisse Fonları' },
-    { name: 'Atlas Portföy Yönetimi A.Ş.', description: 'Hisse & Serbest Fonlar' },
-    { name: 'Pardus Portföy Yönetimi A.Ş.', description: 'Hisse & Katılım Fonları' },
-    { name: 'Diğer Portföy Şirketleri', description: 'Otomatik Akıllı Sniffing' },
-  ];
-
-  // Fon Kodu Girildiğinde TEFAS'tan Otomatik Künye ve PYŞ Çekme
-  const handleCodeChange = async (val: string) => {
-    const clean = val.toUpperCase().trim();
-    setCode(clean);
-    setSniffedSuccess(null);
-
-    // 3, 4 veya 5 karakterli fon kodlarında TEFAS'tan sorgula (Örn: TI1, TTE, GAE, ZP61)
-    if (clean.length >= 3 && clean.length <= 5) {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
       try {
         setIsSniffing(true);
-        const profile = await sniffTefasProfile(clean);
-        if (profile && (profile.foundInTefas || (profile as any).found)) {
+        const profile = await sniffTefasProfile(clean, controller.signal);
+        if (controller.signal.aborted) return;
+        if (profile && profile.foundInTefas) {
           if (profile.title) setTitle(profile.title);
           if (profile.manager) setManager(profile.manager);
-          if (profile.annualFeeRatio && !isManualFee) {
+          if (profile.annualFeeRatio != null && !isManualFee) {
             setFeePercent((profile.annualFeeRatio * 100).toFixed(2));
           }
           setSniffedSuccess(profile.manager || profile.title);
         }
-      } catch (err) {
-        // Sessiz devam et
+      } catch {
+        // İptal veya TEFAS geçici erişim hatasında sessiz devam et
       } finally {
-        setIsSniffing(false);
+        if (!controller.signal.aborted) {
+          setIsSniffing(false);
+        }
       }
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [code, isManualFee]);
+
+  const handleCodeChange = (val: string) => {
+    const clean = val.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    setCode(clean);
+    setSniffedSuccess(null);
+    setPreviewData(null);
+    if (clean.length < 3 || clean.length > 5) {
+      setIsSniffing(false);
+    }
+    if (sniffedSuccess) {
+      setTitle('');
+      setManager('');
     }
   };
 
-  // 1. Dry-Run KAP Önizleme (Veritabanına Yazmaz)
+  // Dry-run KAP önizleme (veritabanına yazmaz)
   const handlePreviewKap = async () => {
     const cleanCode = code.trim().toUpperCase();
-    if (!cleanCode) {
-      setError('Önizleme için lütfen önce bir fon kodu giriniz.');
+    if (cleanCode.length < 2) {
+      setError('Önizleme için en az 2 karakterli geçerli bir fon kodu giriniz.');
       return;
     }
     try {
@@ -123,22 +120,23 @@ export default function NewFundModal({
       setPreviewLoading(true);
       const preview = await previewKapReport(cleanCode);
       setPreviewData(preview);
-    } catch (err: any) {
-      setError(err?.message || 'KAP raporu önizlenirken bir hata oluştu.');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'KAP raporu önizlenirken bir hata oluştu.';
+      setError(message);
       setPreviewData(null);
     } finally {
       setPreviewLoading(false);
     }
   };
 
-  // 2. Asıl Fon Kaydı (KAP Taraması ile)
+  // Fon kaydı (autoDiscover=true iken KAP keşfi backend'de tek seferde yürütülür)
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     const cleanCode = code.trim().toUpperCase();
-    if (!cleanCode) {
-      setError('Lütfen geçerli bir fon kodu giriniz.');
+    if (!/^[A-Z0-9]{2,10}$/.test(cleanCode)) {
+      setError('Fon kodu 2 ile 10 karakter arasında yalnızca harf ve rakam içermelidir.');
       return;
     }
 
@@ -151,31 +149,22 @@ export default function NewFundModal({
         setLoading(false);
         return;
       }
-      const feeRatio = feePercentValue / 100; // API sözleşmesi: oran (0–1)
+      const feeRatio = feePercentValue / 100;
 
-      // 1. Backend'e yeni fonu kaydet ve anında KAP'tan son dağılım raporunu indirip ayrıştır
       const result = await createFund({
         code: cleanCode,
-        title: title.trim() || `${cleanCode} Yatırım Fonu`,
-        manager: manager.trim() || 'Diğer Portföy Şirketleri',
+        title: title.trim() || undefined,
+        manager: manager.trim() || undefined,
         annualFeeRatio: feeRatio,
         displayOrder: 10,
         autoDiscover: autoDiscover,
       });
 
-      // 2. Fallback KAP taraması
-      if (autoDiscover && !result.reportDiscovered) {
-        try {
-          await triggerAutoDiscovery(cleanCode);
-        } catch (kapErr) {
-          console.warn('KAP ek tarama uyarısı:', kapErr);
-        }
-      }
-
-      onSuccess(cleanCode);
+      onSuccess(cleanCode, result.message);
       onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Fon kaydedilirken bir hata oluştu.');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Fon kaydedilirken bir hata oluştu.';
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -232,7 +221,7 @@ export default function NewFundModal({
                 ) : (
                   <>
                     <Eye className="h-3 w-3" />
-                    <span>⚡ KAP'tan Önizle (Dry-Run)</span>
+                    <span>KAP&apos;tan Önizle (Dry-Run)</span>
                   </>
                 )}
               </button>
@@ -240,6 +229,7 @@ export default function NewFundModal({
             <input
               type="text"
               required
+              minLength={2}
               maxLength={10}
               placeholder="Örn: GAE, AFT, MAC, TI2, TTE..."
               value={code}
@@ -249,41 +239,58 @@ export default function NewFundModal({
             {isSniffing && (
               <p className="mt-1.5 flex items-center gap-1.5 text-xs text-indigo-400 animate-pulse">
                 <RefreshCw className="h-3 w-3 animate-spin" />
-                <span>TEFAS'tan fon künyesi ve kurucu şirket taranıyor...</span>
+                <span>TEFAS&apos;tan fon künyesi ve kurucu şirket taranıyor...</span>
               </p>
             )}
             {previewLoading && (
               <p className="mt-1.5 flex items-center gap-1.5 text-xs text-cyan-400 animate-pulse">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                <span>KAP'tan son portföy dağılım raporu indiriliyor ve analiz ediliyor (5-10 sn sürebilir)...</span>
+                <span>KAP&apos;tan son portföy dağılım raporu indiriliyor ve analiz ediliyor (5-10 sn sürebilir)...</span>
               </p>
             )}
             {sniffedSuccess && !isSniffing && !previewLoading && (
               <p className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
                 <Check className="h-3.5 w-3.5" />
-                <span>TEFAS'tan Otomatik Doğrulandı: <strong>{sniffedSuccess}</strong></span>
+                <span>TEFAS&apos;tan Otomatik Doğrulandı: <strong>{sniffedSuccess}</strong></span>
               </p>
             )}
           </div>
 
-          {/* ⚡ DRY-RUN ÖNİZLEME KARTI */}
+          {/* Dry-run önizleme kartı */}
           {previewData && (
             <div className="rounded-xl border border-cyan-500/30 bg-slate-950/90 p-4 shadow-lg animate-in fade-in slide-in-from-top-2 duration-300">
-              <div className="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5 mb-3">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-emerald-400" />
                   <span className="text-xs font-bold text-white">
                     Dry-Run Rapor Röntgeni ({previewData.fundCode})
                   </span>
                 </div>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  previewData.sanityCheckPassed
-                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                    : 'bg-rose-500/10 text-rose-400 border-rose-500/30'
-                }`}>
-                  {previewData.sanityCheckPassed ? '🟢 Tutarlı (Geçti)' : '🔴 Şüpheli'}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {previewData.reportDate ? (
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30">
+                      Dönem: {previewData.reportDate}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-300 border border-rose-500/30">
+                      Tarih Yok
+                    </span>
+                  )}
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    previewData.sanityCheckPassed
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                      : 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                  }`}>
+                    {previewData.sanityCheckPassed ? 'Tutarlı (Geçti)' : 'Şüpheli'}
+                  </span>
+                </div>
               </div>
+
+              {!previewData.sanityCheckPassed && previewData.sanityCheckMessage && (
+                <div className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                  {previewData.sanityCheckMessage}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-center">
                 <div className="rounded-lg bg-slate-900/80 p-2 border border-slate-800">
@@ -315,9 +322,10 @@ export default function NewFundModal({
                   <div className="text-[10px] text-slate-400">Teminat Oranı</div>
                   <div className="text-sm font-bold text-cyan-400 font-mono">
                     %{safeFormatNum(
-                      previewData.assetBreakdown?.viop?.weightPercentage ??
                       previewData.viopCashRatioDeclared ??
-                      (previewData.cashCollateralRatio !== undefined ? previewData.cashCollateralRatio * 100 : 0)
+                      (previewData.cashCollateralRatio != null ? previewData.cashCollateralRatio * 100 : null) ??
+                      previewData.assetBreakdown?.viop?.weightPercentage ??
+                      0
                     )}
                   </div>
                 </div>
@@ -371,30 +379,18 @@ export default function NewFundModal({
                 Portföy Yönetim Şirketi (Kurucu Kurum)
               </label>
               <span className="text-[10px] text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                ⚡ Otonom AI Sniffing
+                TEFAS&apos;tan Otomatik Dolar
               </span>
             </div>
-            <select
+            <input
+              type="text"
+              placeholder="Örn: İş Portföy Yönetimi A.Ş. (Opsiyonel — TEFAS'tan otomatik dolar)"
               value={manager}
               onChange={(e) => setManager(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-xs text-white focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="" disabled>
-                -- Portföy Yönetim Şirketi (Kod girildiğinde TEFAS'tan otomatik dolar) --
-              </option>
-              {manager && !supportedManagers.some((m) => m.name === manager) && (
-                <option value={manager}>
-                  {manager} (TEFAS Resmi Kurucu)
-                </option>
-              )}
-              {supportedManagers.map((m, idx) => (
-                <option key={idx} value={m.name}>
-                  {m.name} ({m.description})
-                </option>
-              ))}
-            </select>
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
             <p className="text-[10px] text-slate-500 mt-1">
-              💡 Not: Raporun sayfa düzeni (yatay/dikey, SPK formatı) Content Sniffing yarış motoruyla otomatik tespit edilir; manuel parser seçmeniz gerekmez.
+              Fon kodu girildiğinde TEFAS&apos;tan otomatik doldurulur; boş bırakılırsa kayıt sırasında backend tarafından tamamlanır.
             </p>
           </div>
 
@@ -462,7 +458,7 @@ export default function NewFundModal({
               className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
             />
             <label htmlFor="autoDiscover" className="text-xs text-slate-300 select-none">
-              Kaydeder kaydetmez KAP'tan en son dağılım raporunu otomatik tara ve indir
+              Kaydeder kaydetmez KAP&apos;tan en son dağılım raporunu otomatik tara ve indir
             </label>
           </div>
 

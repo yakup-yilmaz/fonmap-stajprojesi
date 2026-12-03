@@ -3,49 +3,34 @@ package com.fonmap.infrastructure.client.yahoo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fonmap.infrastructure.client.HistoricalPriceProvider;
+import com.fonmap.infrastructure.service.InstrumentClassificationService;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * ============================================================================
- * FONMAP — Yahoo Finance Tarihsel Fiyat Sağlayıcısı (Historical Price Provider)
- * ============================================================================
- * 
- * Yahoo Finance v8 chart API (/v8/finance/chart/{ticker}?period1=...&period2=...&interval=1d)
- * üzerinden hisse senetleri, endeksler, döviz ve emtiaların tarihsel günlük borsa kapanışlarını çeker.
- * 
- * KRİTİK GÖREVLERİ & MİMARİ ÖZELLİKLERİ:
- * 1. Tek Ağ İstekli Tarih Aralığı:
- *    30-60 günlük tüm iş günlerinin kapanışlarını tek bir HTTP paketinde alır.
- * 
- * 2. İki Kademeli Önbellek (L1 In-Memory + L2 Redis):
- *    Tarihsel kapanış fiyatları geçmişe ait ve sabittir (immutable).
- *    Aynı varlık ve tarih aralığı tekrar sorgulandığında internete çıkmaz, RAM'den milisaniyede döner.
- *    Böylece Yahoo Finance rate limit'e (429 Too Many Requests) ASLA takılmaz.
- * 
- * 3. Eşzamanlı Toplu Çekim (Concurrent Batch Processing):
- *    Portföydeki 20 hissenin tarihsel verisini Java paralel akışı (parallelStream) ile
- *    paralel çeker; backtest hazırlık süresini saniyelerden milisaniyelere indirir.
- * 
- * 4. Finansal Zaman Dilimi & Takasbank Standartları:
- *    Epoch Unix damgalarını BIST resmi işlem saati olan 'Europe/Istanbul' (UTC+3) diliminde
- *    yerel tarihe (LocalDate) dönüştürür.
+ * Yahoo Finance v8 Chart API üzerinden backtest ve ağırlık kalibrasyonu için tarihsel günlük kapanış serilerini çeker.
+ * Bellek içi LRU (L1) ve Redis (L2) iki katmanlı önbellekleme ile dış API yükünü sınırlar.
  */
 @Slf4j
 @Component("yahooFinanceHistoricalPriceProvider")
@@ -56,37 +41,88 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
     private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
     private static final Duration REDIS_CACHE_TTL = Duration.ofHours(24);
+    private static final int MAX_MEMORY_CACHE_ENTRIES = 2_000;
+    private static final Duration INTRADAY_L1_TTL = Duration.ofMinutes(5);
+    private static final Duration HISTORICAL_L1_TTL = Duration.ofHours(24);
+
+    private record TimedHistoricalEntry(Map<LocalDate, BigDecimal> prices, Instant expiresAt) {
+        boolean isExpired(Instant now) {
+            return now.isAfter(expiresAt);
+        }
+    }
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
     private final RedisTemplate<String, Object> redisTemplate;
+    private final InstrumentClassificationService classificationService;
+    private final ExecutorService batchExecutor;
 
-    // L1 RAM Önbelleği: Key = "SYMBOL:START_DATE:END_DATE", Value = Map<LocalDate, BigDecimal>
-    private final ConcurrentMap<String, Map<LocalDate, BigDecimal>> memoryCache = new ConcurrentHashMap<>();
+    private final Map<String, TimedHistoricalEntry> memoryCache =
+            Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, TimedHistoricalEntry> eldest) {
+                    return size() > MAX_MEMORY_CACHE_ENTRIES;
+                }
+            });
 
     @Autowired
     public YahooFinanceHistoricalPriceProvider(
             ObjectMapper objectMapper,
-            @Autowired(required = false) @Qualifier("genericRedisTemplate") RedisTemplate<String, Object> redisTemplate) {
+            @Autowired(required = false) @Qualifier("genericRedisTemplate") RedisTemplate<String, Object> redisTemplate,
+            @Autowired(required = false) InstrumentClassificationService classificationService) {
+        this(buildDefaultRestClient(), objectMapper, redisTemplate, classificationService);
+    }
+
+    public YahooFinanceHistoricalPriceProvider(
+            ObjectMapper objectMapper,
+            RedisTemplate<String, Object> redisTemplate) {
+        this(buildDefaultRestClient(), objectMapper, redisTemplate, new InstrumentClassificationService());
+    }
+
+    public YahooFinanceHistoricalPriceProvider(
+            RestClient restClient,
+            ObjectMapper objectMapper,
+            RedisTemplate<String, Object> redisTemplate) {
+        this(restClient, objectMapper, redisTemplate, new InstrumentClassificationService());
+    }
+
+    public YahooFinanceHistoricalPriceProvider(
+            RestClient restClient,
+            ObjectMapper objectMapper,
+            RedisTemplate<String, Object> redisTemplate,
+            InstrumentClassificationService classificationService) {
+        this.restClient = restClient;
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.redisTemplate = redisTemplate;
-        this.restClient = RestClient.builder()
+        this.classificationService = classificationService != null
+                ? classificationService
+                : new InstrumentClassificationService();
+        this.batchExecutor = Executors.newFixedThreadPool(8, r -> {
+            Thread t = new Thread(r, "yahoo-hist-worker");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    private static RestClient buildDefaultRestClient() {
+        HttpClient jdkClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(jdkClient);
+        requestFactory.setReadTimeout(Duration.ofSeconds(10));
+
+        return RestClient.builder()
                 .baseUrl(YAHOO_BASE_URL)
+                .requestFactory(requestFactory)
                 .defaultHeader(HttpHeaders.USER_AGENT, USER_AGENT)
                 .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
                 .build();
     }
 
-    /**
-     * Testler ve özel yapılandırmalar için RestClient enjeksiyonlu yapıcı metot.
-     */
-    public YahooFinanceHistoricalPriceProvider(
-            RestClient restClient,
-            ObjectMapper objectMapper,
-            RedisTemplate<String, Object> redisTemplate) {
-        this.restClient = restClient;
-        this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
-        this.redisTemplate = redisTemplate;
+    @PreDestroy
+    public void shutdown() {
+        batchExecutor.shutdownNow();
     }
 
     @Override
@@ -96,44 +132,42 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
         }
 
         if (startDate.isAfter(endDate)) {
-            log.warn("[{}] Başlangıç tarihi bitiş tarihinden sonra olamaz: Start={}, End={}", PROVIDER_NAME, startDate, endDate);
+            log.warn("[{}] Başlangıç tarihi bitiş tarihinden sonra olamaz: Start={}, End={}",
+                    PROVIDER_NAME, startDate, endDate);
             return Collections.emptyMap();
         }
 
         String normalizedSymbol = normalizeSymbol(symbol);
 
-        // Repo / Mevduat borsa enstrümanı olmadığı için Yahoo'da işlem görmez
-        if (isNonTradableAsset(normalizedSymbol)) {
-            log.trace("[{}] '{}' borsa işlem enstrümanı değil (Repo/Mevduat), atlandı.", PROVIDER_NAME, normalizedSymbol);
+        if (classificationService.isNonTradableForEquityHistory(normalizedSymbol, null, null)) {
+            log.trace("[{}] '{}' borsa işlem enstrümanı değil (Repo/Mevduat/Tahvil), atlandı.",
+                    PROVIDER_NAME, normalizedSymbol);
             return Collections.emptyMap();
         }
 
         String cacheKey = buildCacheKey(normalizedSymbol, startDate, endDate);
+        Instant now = Instant.now();
+        boolean includesTodayOrFuture = !endDate.isBefore(LocalDate.now(ISTANBUL_ZONE));
+        Duration l1Ttl = includesTodayOrFuture ? INTRADAY_L1_TTL : HISTORICAL_L1_TTL;
 
-        // 1. ADIM: L1 In-Memory Önbellek Kontrolü
-        Map<LocalDate, BigDecimal> l1Result = memoryCache.get(cacheKey);
-        if (l1Result != null) {
-            log.trace("[{}] '{}' [{} - {}] L1 RAM önbelleğinden sunuldu ({} gün).",
-                    PROVIDER_NAME, normalizedSymbol, startDate, endDate, l1Result.size());
-            return new TreeMap<>(l1Result);
+        TimedHistoricalEntry l1Entry = memoryCache.get(cacheKey);
+        if (l1Entry != null) {
+            if (!l1Entry.isExpired(now)) {
+                return new TreeMap<>(l1Entry.prices());
+            }
+            memoryCache.remove(cacheKey);
         }
 
-        // 2. ADIM: L2 Redis Önbellek Kontrolü
-        Map<LocalDate, BigDecimal> l2Result = getFromRedis(cacheKey);
+        Map<LocalDate, BigDecimal> l2Result = includesTodayOrFuture ? null : getFromRedis(cacheKey);
         if (l2Result != null && !l2Result.isEmpty()) {
-            memoryCache.put(cacheKey, l2Result);
-            log.trace("[{}] '{}' [{} - {}] L2 Redis önbelleğinden sunuldu ({} gün).",
-                    PROVIDER_NAME, normalizedSymbol, startDate, endDate, l2Result.size());
-            return new TreeMap<>(l2Result);
+            Map<LocalDate, BigDecimal> immutableCopy = Map.copyOf(l2Result);
+            memoryCache.put(cacheKey, new TimedHistoricalEntry(immutableCopy, now.plus(l1Ttl)));
+            return new TreeMap<>(immutableCopy);
         }
 
-        // 3. ADIM: Yahoo Finance v8 API Çağrısı
         String yahooTicker = formatYahooTicker(normalizedSymbol);
         long epochStart = startDate.atStartOfDay(ISTANBUL_ZONE).toEpochSecond();
         long epochEnd = endDate.atTime(23, 59, 59).atZone(ISTANBUL_ZONE).toEpochSecond();
-
-        log.debug("[{}] '{}' (Yahoo: '{}') için tarihsel veri çekiliyor: [{} - {}] (Epoch: {} - {})",
-                PROVIDER_NAME, normalizedSymbol, yahooTicker, startDate, endDate, epochStart, epochEnd);
 
         try {
             String jsonResponse = restClient.get()
@@ -149,16 +183,19 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
             Map<LocalDate, BigDecimal> parsedPrices = parseYahooChartResponse(jsonResponse, startDate, endDate);
 
             if (!parsedPrices.isEmpty()) {
-                // Önbelleklere yaz
-                memoryCache.put(cacheKey, parsedPrices);
-                putToRedis(cacheKey, parsedPrices);
-                log.info("[{}] '{}' başarıyla alındı: {} borsa işlem günü.", PROVIDER_NAME, normalizedSymbol, parsedPrices.size());
+                Map<LocalDate, BigDecimal> immutableCopy = Map.copyOf(parsedPrices);
+                memoryCache.put(cacheKey, new TimedHistoricalEntry(immutableCopy, Instant.now().plus(l1Ttl)));
+                if (!includesTodayOrFuture) {
+                    putToRedis(cacheKey, immutableCopy);
+                }
+                log.info("[{}] '{}' başarıyla alındı: {} borsa işlem günü.",
+                        PROVIDER_NAME, normalizedSymbol, parsedPrices.size());
             } else {
                 log.warn("[{}] '{}' için belirtilen aralıkta borsa kapanış verisi bulunamadı: [{} - {}]",
                         PROVIDER_NAME, normalizedSymbol, startDate, endDate);
             }
 
-            return parsedPrices;
+            return new TreeMap<>(parsedPrices);
 
         } catch (Exception e) {
             log.error("[{}] '{}' tarihsel veri çekilirken hata: {}", PROVIDER_NAME, normalizedSymbol, e.getMessage());
@@ -175,24 +212,24 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
 
         Map<String, Map<LocalDate, BigDecimal>> resultMap = new ConcurrentHashMap<>();
 
-        // Java paralel akış (parallelStream) ile eşzamanlı çekim
-        symbols.parallelStream()
+        List<CompletableFuture<Void>> futures = symbols.stream()
                 .filter(Objects::nonNull)
                 .map(String::trim)
                 .filter(s -> !s.isBlank())
                 .distinct()
-                .forEach(symbol -> {
+                .map(symbol -> CompletableFuture.runAsync(() -> {
                     try {
                         Map<LocalDate, BigDecimal> closes = getHistoricalCloses(symbol, startDate, endDate);
                         if (closes != null && !closes.isEmpty()) {
                             resultMap.put(normalizeSymbol(symbol), closes);
                         }
                     } catch (Exception e) {
-                        log.warn("[{}] Toplu çekimde '{}' alınamadı, diğerleri devam ediyor: {}",
-                                PROVIDER_NAME, symbol, e.getMessage());
+                        log.warn("[{}] Toplu çekimde '{}' alınamadı: {}", PROVIDER_NAME, symbol, e.getMessage());
                     }
-                });
+                }, batchExecutor))
+                .toList();
 
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
         return resultMap;
     }
 
@@ -201,9 +238,6 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
         return PROVIDER_NAME;
     }
 
-    /**
-     * Yahoo Finance v8 chart JSON yanıtını ayrıştırır ve tarih -> kapanış fiyatı haritasına dönüştürür.
-     */
     public Map<LocalDate, BigDecimal> parseYahooChartResponse(String jsonResponse, LocalDate startDate, LocalDate endDate) {
         if (jsonResponse == null || jsonResponse.isBlank()) {
             return Collections.emptyMap();
@@ -216,9 +250,6 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
             JsonNode resultNode = root.path("chart").path("result");
 
             if (!resultNode.isArray() || resultNode.isEmpty()) {
-                JsonNode errorNode = root.path("chart").path("error");
-                String errorDesc = errorNode.isMissingNode() ? "Bilinmeyen API hatası" : errorNode.toString();
-                log.warn("[{}] Yahoo JSON yanıtında sonuç bulunamadı: {}", PROVIDER_NAME, errorDesc);
                 return Collections.emptyMap();
             }
 
@@ -227,7 +258,6 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
             JsonNode quoteNode = chartItem.path("indicators").path("quote");
 
             if (!timestampNode.isArray() || timestampNode.isEmpty() || !quoteNode.isArray() || quoteNode.isEmpty()) {
-                log.debug("[{}] Zaman damgası veya fiyat dizisi boş.", PROVIDER_NAME);
                 return Collections.emptyMap();
             }
 
@@ -242,24 +272,22 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
                 JsonNode priceNode = closeArray.get(i);
 
                 if (timeNode == null || !timeNode.isNumber() || priceNode == null || priceNode.isNull() || !priceNode.isNumber()) {
-                    continue; // Tatil veya işlem görmeyen gün
+                    continue;
                 }
 
                 long epochSec = timeNode.asLong();
                 LocalDate priceDate = Instant.ofEpochSecond(epochSec).atZone(ISTANBUL_ZONE).toLocalDate();
 
-                // İstenen tarih aralığı dışındakileri filtrele
                 if (priceDate.isBefore(startDate) || priceDate.isAfter(endDate)) {
                     continue;
                 }
 
-                double closeValue = priceNode.asDouble();
-                if (closeValue <= 0.0) {
+                BigDecimal closeRaw = priceNode.decimalValue();
+                if (closeRaw == null || closeRaw.compareTo(BigDecimal.ZERO) <= 0) {
                     continue;
                 }
 
-                BigDecimal closePrice = BigDecimal.valueOf(closeValue).setScale(4, RoundingMode.HALF_UP);
-                closesMap.put(priceDate, closePrice);
+                closesMap.put(priceDate, closeRaw.setScale(4, RoundingMode.HALF_UP));
             }
 
             return closesMap;
@@ -270,21 +298,23 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
         }
     }
 
-    /**
-     * Varlık sembolünü Yahoo Finance ticker formatına dönüştürür.
-     */
     public String formatYahooTicker(String symbol) {
-        if (symbol == null) return "";
+        if (symbol == null) {
+            return "";
+        }
         String upper = symbol.trim().toUpperCase(Locale.ROOT);
 
         if (upper.endsWith(".IS") || upper.endsWith("=X") || upper.endsWith("=F")) {
             return upper;
         }
 
-        if (upper.equals("USD") || upper.equals("USDTRY") ||
-            upper.equals("EUR") || upper.equals("EURTRY") ||
-            upper.equals("GBP") || upper.equals("GBPTRY")) {
-            String base = upper.endsWith("TRY") ? upper : upper + "TRY";
+        String compact = upper.replace("/", "");
+        if (compact.equals("USD") || compact.equals("USDTRY")
+                || compact.equals("EUR") || compact.equals("EURTRY")
+                || compact.equals("GBP") || compact.equals("GBPTRY")
+                || compact.equals("CHF") || compact.equals("CHFTRY")
+                || compact.equals("JPY") || compact.equals("JPYTRY")) {
+            String base = compact.endsWith("TRY") ? compact : compact + "TRY";
             return base + "=X";
         }
 
@@ -292,12 +322,13 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
             return "GC=F";
         }
 
-        // BIST hissesi veya endeksi (Örn: THYAO -> THYAO.IS)
         return upper + ".IS";
     }
 
     public String normalizeSymbol(String symbol) {
-        if (symbol == null) return "";
+        if (symbol == null) {
+            return "";
+        }
         String s = symbol.trim().toUpperCase(Locale.ROOT);
         if (s.endsWith(".IS")) {
             s = s.substring(0, s.length() - 3);
@@ -308,21 +339,10 @@ public class YahooFinanceHistoricalPriceProvider implements HistoricalPriceProvi
         return s;
     }
 
-    private boolean isNonTradableAsset(String symbol) {
-        return "REPO".equalsIgnoreCase(symbol)
-                || "MEVDUAT".equalsIgnoreCase(symbol)
-                || "TRY_REPO".equalsIgnoreCase(symbol)
-                || "FAIZ".equalsIgnoreCase(symbol)
-                || "TAKASBANK".equalsIgnoreCase(symbol)
-                || "PPF".equalsIgnoreCase(symbol)
-                || "OVERNIGHT".equalsIgnoreCase(symbol);
-    }
-
     private String buildCacheKey(String symbol, LocalDate startDate, LocalDate endDate) {
         return String.format("fonmap:hist_price:%s:%s:%s", symbol, startDate, endDate);
     }
 
-    @SuppressWarnings("unchecked")
     private Map<LocalDate, BigDecimal> getFromRedis(String key) {
         if (redisTemplate == null) {
             return null;

@@ -1,63 +1,38 @@
 package com.fonmap.application.service.pdf;
 
+import com.fonmap.application.service.pdf.dto.PdfPreviewResponse;
+import com.fonmap.application.service.pdf.event.PdfReportImportedEvent;
+import com.fonmap.application.service.pdf.exception.DuplicateReportForOtherFundException;
 import com.fonmap.domain.entity.*;
 import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.domain.enums.ReportStatus;
 import com.fonmap.infrastructure.parser.dto.ParsedHoldingDto;
 import com.fonmap.infrastructure.parser.dto.ParsedPortfolioReportDto;
 import com.fonmap.infrastructure.parser.factory.PdfParserFactory;
-import com.fonmap.infrastructure.parser.strategy.PdfParserStrategy;
+import com.fonmap.infrastructure.parser.util.HoldingConsolidator;
+import com.fonmap.infrastructure.parser.util.ReportQualityEvaluator;
 import com.fonmap.infrastructure.repository.*;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Lazy;
-import com.fonmap.application.service.calculation.ReturnCalculationService;
-import com.fonmap.application.service.backtest.BacktestCacheService;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import com.fonmap.application.service.pdf.dto.PdfPreviewResponse;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 
 /**
- * =========================================================================================
- * 🎯 PDF İÇERİ AKTARMA VE VERİTABANI KAYIT SERVİSİ (PdfImportService)
- * =========================================================================================
- * 
- * 📌 NE İŞE YARAR? (JUNIOR MÜHENDİS REHBERİ):
- * Bu servis, KAP'tan inen veya sisteme yüklenen ham bir portföy dağılım PDF
- * dosyasını
- * alıp, veritabanımızda kalıcı ve sorgulanabilir 'FundSnapshot' ve 'Holding'
- * kayıtlarına
- * dönüştüren ana köprüdür.
- * 
- * 🏗️ MİMARİDEKİ YERİ:
- * 1. KAP veya Kullanıcı -> Ham PDF (byte[])
- * 2. PdfParserFactory -> İlgili portföy şirketine uygun Stratejiyi (Tera, İş
- * Portföy vb.) seçer.
- * 3. PdfParserStrategy -> Ham metinleri 'ParsedPortfolioReportDto' kargosuna
- * çevirir.
- * 4. PdfImportService -> (BU SINIF) DTO'yu alır, 3 kademeli akıllı hisse
- * eşlemesi yapar,
- * finansal tutarlılık (sanity check) testlerini koşar ve
- * PostgreSQL veritabanına tek bir atomik işlemde (@Transactional) yazar.
- * 
- * 🔍 3 KADEMELİ AKILLI EŞLEME MOTORU (CASCADE MATCHING):
- * PDF'lerde bazen borsa kodu ("THYAO"), bazen ISIN ("TRATHYAO91M5"), bazen de
- * sadece uzun
- * şirket unvanı ("TÜRK HAVA YOLLARI A.O.") yazar. Servisimiz şu sırayla eşleme
- * yapar:
- * 1. Aşama: Ticker Doğrudan Eşleme (Örn: "THYAO" -> Instrument ID) — En hızlı
- * yol (%95).
- * 2. Aşama: ISIN Koduyla Eşleme (Örn: "TRATHYAO91M5" -> Instrument ID).
- * 3. Aşama: 'instrument_aliases' Sözlük Tablosu (Geçmişte admin onayından
- * geçmiş unvanlar).
- * - Hiçbirinde bulunamazsa: Yeni enstrüman/alias oluşturulup admin onay
- * havuzuna düşürülür.
+ * KAP portföy dağılım PDF dosyalarını ayrıştırır, SHA-256 tekillik ve finansal tutarlılık
+ * denetimlerinden geçirir, 3 kademeli (ticker, ISIN, alias) enstrüman eşlemesiyle
+ * {@code FundSnapshot} ve {@code Holding} kayıtlarını atomik olarak kalıcılaştırır.
  */
 @Service
 @Slf4j
@@ -88,51 +63,47 @@ public class PdfImportService {
         this.pdfParserFactory = pdfParserFactory;
     }
 
-    @Autowired
-    @Lazy
-    private ReturnCalculationService returnCalculationService;
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
-    private BacktestCacheService backtestCacheService;
+    private ApplicationEventPublisher eventPublisher;
 
-    /**
-     * Ham PDF baytlarını ayrıştırıp veritabanına eksiksiz kaydeder.
-     * 
-     * @param pdfContent  KAP'tan indirilen PDF'in ham ikili (binary) verisi
-     * @param fundCode    İşlem yapılacak fon kodu (Örn: "THF", "TTE", "DFI", "KHA")
-     * @param pdfUrl      Varsa KAP indirme bağlantısı (denetim/audit amaçlı)
-     * @param sha256      Varsa dosyanın SHA-256 parmak izi (idempotency amaçlı)
-     * @param publishDate Raporun KAP'ta yayımlanma zamanı
-     * @return Veritabanına kalıcı olarak kaydedilen FundSnapshot nesnesi
-     * @throws Exception PDF okuma veya doğrulama hatası durumunda
-     */
+    @Autowired(required = false)
+    private Clock clock;
+
+    private Clock effectiveClock() {
+        return clock != null ? clock : Clock.system(ZoneId.of("Europe/Istanbul"));
+    }
+
     public record PdfImportResult(FundSnapshot snapshot, boolean alreadyImported) {
     }
 
-    /**
-     * PDF içeriğini ve metaverilerini ayrıştırarak veritabanına aktarır.
-     * Geriye dönük uyumluluk için FundSnapshot döner.
-     */
-    @Transactional
     public FundSnapshot importPdfReport(byte[] pdfContent,
             String fundCode,
             String pdfUrl,
             String sha256,
             LocalDateTime publishDate) throws Exception {
-        return importPdfReportWithResult(pdfContent, fundCode, pdfUrl, sha256, publishDate).snapshot();
+        return importPdfReportWithResult(pdfContent, fundCode, pdfUrl, sha256, publishDate, null).snapshot();
     }
 
-    /**
-     * PDF içeriğini içe aktarır ve dosyanın yeni mi içe aktarıldığını yoksa
-     * sistemde zaten kayıtlı mı
-     * olduğunu belirten detaylı PdfImportResult nesnesi döner.
-     */
-    @Transactional
     public PdfImportResult importPdfReportWithResult(byte[] pdfContent,
             String fundCode,
             String pdfUrl,
             String sha256,
             LocalDateTime publishDate) throws Exception {
+        return importPdfReportWithResult(pdfContent, fundCode, pdfUrl, sha256, publishDate, null);
+    }
+
+    /**
+     * PDF'i transaction dışında ayrıştırır ve ardından kısa bir DB transaction'ı ile kaydeder.
+     */
+    public PdfImportResult importPdfReportWithResult(byte[] pdfContent,
+            String fundCode,
+            String pdfUrl,
+            String sha256,
+            LocalDateTime publishDate,
+            LocalDate kapDisclosurePeriodDate) throws Exception {
 
         if (pdfContent == null || pdfContent.length == 0) {
             throw new IllegalArgumentException("İçe aktarılacak PDF içeriği boş olamaz: " + fundCode);
@@ -142,96 +113,136 @@ public class PdfImportService {
         }
 
         String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
+        String effectiveSha = (sha256 != null && !sha256.isBlank()) ? sha256.trim() : computeSha256(pdfContent);
         log.info("[PdfImportService] PDF içe aktarma başlatıldı: Fon='{}', Boyut={} bayt, SHA256={}",
-                normalizedCode, pdfContent.length, sha256);
+                normalizedCode, pdfContent.length, effectiveSha);
 
-        // 1. ADIM: IDEMPOTENCY DENETİMİ (Mükerrer Kayıt Koruması)
-        // Eğer bu dosya (aynı SHA-256) daha önce başarıyla kaydedildiyse, tekrar parse
-        // edip
-        // veritabanını şişirmemek için doğrudan mevcut snapshot'ı döneriz.
-        if (sha256 != null && !sha256.isBlank()) {
-            Optional<FundReport> existingReportOpt = fundReportRepository.findByPdfSha256(sha256);
-            if (existingReportOpt.isPresent()) {
-                FundReport existingReport = existingReportOpt.get();
-                Optional<FundSnapshot> existingSnapshotOpt = fundSnapshotRepository
-                        .findByReportId(existingReport.getId());
-                if (existingSnapshotOpt.isPresent()) {
-                    log.warn(
-                            "[PdfImportService] Bu rapor (SHA256: {}) daha önce içe aktarılmış. Mevcut snapshot dönülüyor.",
-                            sha256);
-                    return new PdfImportResult(existingSnapshotOpt.get(), true);
-                }
+        Fund fund = fundRepository.findByCode(normalizedCode)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Sistemde '" + normalizedCode + "' kodlu aktif bir fon bulunamadı!"));
+
+        FundReport existingSameFundReport = checkExistingReportBySha(fund, effectiveSha);
+        if (existingSameFundReport != null) {
+            Optional<FundSnapshot> existingSnapshotOpt = fundSnapshotRepository.findByReportId(existingSameFundReport.getId());
+            if (existingSnapshotOpt.isPresent()) {
+                log.warn("[PdfImportService] Bu rapor (SHA256: {}) daha önce içe aktarılmış. Mevcut snapshot dönülüyor.",
+                        effectiveSha);
+                return new PdfImportResult(existingSnapshotOpt.get(), true);
             }
         }
 
-        // 2. ADIM: FONUN VERİTABANINDA MEVCUT OLDUĞUNU DOĞRULA
+        LocalDate kapPublishLocalDate = publishDate != null ? publishDate.toLocalDate() : null;
+        ParsedPortfolioReportDto parsedReport = pdfParserFactory.parseWithFallback(
+                pdfContent, normalizedCode, fund.getManager(), kapPublishLocalDate);
+
+        return persistParsedReport(
+                fund, normalizedCode, parsedReport, pdfUrl, effectiveSha,
+                publishDate, kapDisclosurePeriodDate, existingSameFundReport);
+    }
+
+    /**
+     * Önceden ayrıştırılmış raporu (çift parse yapmadan) veritabanına aktarır.
+     */
+    public PdfImportResult importParsedReport(ParsedPortfolioReportDto parsedReport,
+            String fundCode,
+            String pdfUrl,
+            String sha256,
+            LocalDateTime publishDate,
+            LocalDate kapDisclosurePeriodDate) {
+
+        if (parsedReport == null) {
+            throw new IllegalStateException("Ayrıştırılmış portföy raporu boş olamaz: " + fundCode);
+        }
+        if (fundCode == null || fundCode.isBlank()) {
+            throw new IllegalArgumentException("Fon kodu boş olamaz");
+        }
+
+        String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
+        String effectiveSha = (sha256 != null && !sha256.isBlank()) ? sha256.trim() : null;
+
         Fund fund = fundRepository.findByCode(normalizedCode)
                 .orElseThrow(() -> new IllegalArgumentException(
-                        "Sistemde '" + normalizedCode + "' kodlu bir fon bulunamadı!"));
+                        "Sistemde '" + normalizedCode + "' kodlu aktif bir fon bulunamadı!"));
 
-        // 3. ADIM: FABRİKADAN UYGUN STRATEJİYİ AL VE KADEMELİ GÜVENLİ FALLBACK İLE
-        // AYRIŞTIR
-        ParsedPortfolioReportDto parsedReport = pdfParserFactory.parseWithFallback(pdfContent, normalizedCode,
-                fund.getManager());
+        FundReport existingSameFundReport = effectiveSha != null
+                ? checkExistingReportBySha(fund, effectiveSha)
+                : null;
+        if (existingSameFundReport != null) {
+            Optional<FundSnapshot> existingSnapshotOpt = fundSnapshotRepository.findByReportId(existingSameFundReport.getId());
+            if (existingSnapshotOpt.isPresent()) {
+                return new PdfImportResult(existingSnapshotOpt.get(), true);
+            }
+        }
+
+        return persistParsedReport(
+                fund, normalizedCode, parsedReport, pdfUrl, effectiveSha,
+                publishDate, kapDisclosurePeriodDate, existingSameFundReport);
+    }
+
+    private FundReport checkExistingReportBySha(Fund targetFund, String effectiveSha) {
+        if (effectiveSha == null || effectiveSha.isBlank()) {
+            return null;
+        }
+        Optional<FundReport> sameFund = fundReportRepository.findByFundIdAndPdfSha256(targetFund.getId(), effectiveSha);
+        if (sameFund.isPresent()) {
+            return sameFund.get();
+        }
+        List<FundReport> activeMatches = fundReportRepository.findActiveByPdfSha256(effectiveSha);
+        if (activeMatches != null) {
+            for (FundReport report : activeMatches) {
+                if (report.getFund() != null
+                        && !report.getFund().getCode().equalsIgnoreCase(targetFund.getCode())) {
+                    throw new DuplicateReportForOtherFundException(
+                            report.getFund().getCode(),
+                            "Bu PDF dosyası sistemde zaten '" + report.getFund().getCode() + "' fonu için kayıtlıdır.");
+                }
+            }
+        }
+        return null;
+    }
+
+    private PdfImportResult persistParsedReport(
+            Fund fund,
+            String normalizedCode,
+            ParsedPortfolioReportDto parsedReport,
+            String pdfUrl,
+            String effectiveSha,
+            LocalDateTime publishDate,
+            LocalDate kapDisclosurePeriodDate,
+            FundReport reusableShaReport) {
 
         if (parsedReport == null || parsedReport.getHoldings() == null || parsedReport.getHoldings().isEmpty()) {
             throw new IllegalStateException(
                     "PDF ayrıştırıldı ancak fon portföyünde hiçbir varlık bulunamadı: " + normalizedCode);
+        }
+        if (parsedReport.getReportDate() == null && kapDisclosurePeriodDate != null) {
+            log.info("[PdfImportService] PDF metninden tarih çıkmadı, KAP metadata dönem tarihi ({}) kullanılıyor: Fon='{}'",
+                    kapDisclosurePeriodDate, normalizedCode);
+            parsedReport.setReportDate(kapDisclosurePeriodDate);
         }
         if (parsedReport.getReportDate() == null) {
             throw new IllegalArgumentException(
                     "PDF ayrıştırıldı ancak fon portföy rapor tarihi tespit edilemedi: " + normalizedCode);
         }
 
-        // 4. ADIM: FİNANSAL TUTARLILIK KONTROLÜ (SANITY CHECK)
-        // Portföydeki tüm varlıkların ağırlık toplamı hesaplanır (Kaldıraçsız fonlarda
-        // ~%100 olmalıdır).
-        boolean isSuspicious = performSanityCheck(parsedReport);
-
-        // 5. ADIM: FUND REPORT (RAPOR DENETİM METAVERİSİ) OLUŞTUR VE KAYDET
-        FundReport fundReport = fundReportRepository
-                .findByFundIdAndReportDateWithFund(fund.getId(), parsedReport.getReportDate())
-                .orElseGet(() -> FundReport.builder()
-                        .fund(fund)
-                        .reportDate(parsedReport.getReportDate())
-                        .publishDate(publishDate != null ? publishDate : LocalDateTime.now())
-                        .pdfUrl(pdfUrl)
-                        .pdfSha256(sha256 != null ? sha256 : "LOCAL_" + UUID.randomUUID())
-                        .status(ReportStatus.PARSED)
-                        .build());
-
-        fundReport.setStatus(ReportStatus.PARSED);
-        if (pdfUrl != null) {
-            fundReport.setPdfUrl(pdfUrl);
-        }
-        if (sha256 != null) {
-            fundReport.setPdfSha256(sha256);
-        }
-        fundReport = fundReportRepository.save(fundReport);
-
-        // 6. ADIM: FUND SNAPSHOT (PORTFÖY ÖZETİ) OLUŞTUR VE KAYDET
-        // Önce aynı rapor için daha önceden kalan eski snapshot varsa onu temizle ya da
-        // güncelle
-        Optional<FundSnapshot> existingSnapshotOpt = fundSnapshotRepository.findByReportId(fundReport.getId());
-        FundSnapshot snapshot;
-        if (existingSnapshotOpt.isPresent()) {
-            snapshot = existingSnapshotOpt.get();
-            // Eski snapshot'a bağlı önceki holding kayıtlarını temizle
-            List<Holding> oldHoldings = holdingRepository.findBySnapshotIdWithInstrument(snapshot.getId());
-            if (!oldHoldings.isEmpty()) {
-                holdingRepository.deleteAll(oldHoldings);
+        List<ParsedHoldingDto> validHoldingDtos = new ArrayList<>();
+        for (ParsedHoldingDto itemDto : parsedReport.getHoldings()) {
+            String ticker = itemDto.getTicker() != null ? itemDto.getTicker().trim().toUpperCase(Locale.ROOT) : "";
+            if (HoldingConsolidator.INVALID_TICKERS.contains(ticker)) {
+                log.warn("[PdfImportService] Ozet / sahte menkul kiymet satiri filtrelendi: '{}'", ticker);
+                continue;
             }
-        } else {
-            snapshot = new FundSnapshot();
+            validHoldingDtos.add(itemDto);
+        }
+        if (validHoldingDtos.isEmpty()) {
+            throw new IllegalStateException(
+                    "PDF ayrıştırıldı ancak geçerli hiçbir portföy varlığı kalmadı: " + normalizedCode);
         }
 
-        snapshot.setFund(fund);
-        snapshot.setReport(fundReport);
-        snapshot.setSnapshotDate(parsedReport.getReportDate());
-
+        boolean isSuspicious = false;
         BigDecimal tnv = parsedReport.getTotalNetAssetValue();
         if (tnv == null || tnv.compareTo(BigDecimal.ZERO) <= 0) {
-            BigDecimal sumTotalValue = parsedReport.getHoldings().stream()
+            BigDecimal sumTotalValue = validHoldingDtos.stream()
                     .filter(h -> h.getTotalValue() != null)
                     .map(ParsedHoldingDto::getTotalValue)
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -240,15 +251,26 @@ public class PdfImportService {
             } else {
                 tnv = BigDecimal.ZERO;
                 isSuspicious = true;
-                log.warn(
-                        "[PdfImportService] Fon '{}' için TNV belirlenemedi; yapay değer atanmadı, snapshot şüpheli (isSuspicious=true) olarak işaretlendi.",
+                log.warn("[PdfImportService] Fon '{}' için TNV belirlenemedi; snapshot şüpheli olarak işaretlendi.",
                         fund.getCode());
             }
         }
-        snapshot.setTotalNetAssetValue(tnv);
+
+        ParsedPortfolioReportDto evaluatedReport = ParsedPortfolioReportDto.builder()
+                .fundCode(normalizedCode)
+                .reportDate(parsedReport.getReportDate())
+                .totalNetAssetValue(tnv)
+                .stockRatio(parsedReport.getStockRatio())
+                .viopCashRatio(parsedReport.getViopCashRatio())
+                .holdings(validHoldingDtos)
+                .build();
+        if (!isSuspicious) {
+            isSuspicious = performSanityCheck(evaluatedReport);
+        }
+
         BigDecimal effectiveStockRatio = parsedReport.getStockRatio();
         if (effectiveStockRatio == null || effectiveStockRatio.compareTo(BigDecimal.ZERO) == 0) {
-            BigDecimal equitySum = parsedReport.getHoldings().stream()
+            BigDecimal equitySum = validHoldingDtos.stream()
                     .filter(h -> (h.isEquity() || h.getAssetClassHint() == null
                             || h.getAssetClassHint() == AssetClass.EQUITY) && h.getWeightRatio() != null)
                     .map(ParsedHoldingDto::getWeightRatio)
@@ -258,145 +280,157 @@ public class PdfImportService {
             }
         }
 
-        snapshot.setStockRatio(effectiveStockRatio != null
+        final BigDecimal finalTnv = tnv;
+        final BigDecimal finalStockRatio = effectiveStockRatio != null
                 ? effectiveStockRatio.setScale(4, RoundingMode.HALF_UP)
-                : BigDecimal.ZERO);
-        snapshot.setViopCashRatio(parsedReport.getViopCashRatio() != null
+                : BigDecimal.ZERO;
+        final BigDecimal finalViopRatio = parsedReport.getViopCashRatio() != null
                 ? parsedReport.getViopCashRatio().setScale(4, RoundingMode.HALF_UP)
-                : BigDecimal.ZERO);
-        snapshot.setIsSuspicious(isSuspicious);
+                : BigDecimal.ZERO;
+        final boolean finalSuspicious = isSuspicious;
+        final LocalDate finalReportDate = parsedReport.getReportDate();
+        final String finalSha = (effectiveSha != null && !effectiveSha.isBlank())
+                ? effectiveSha
+                : "LOCAL_" + UUID.randomUUID();
+        final LocalDateTime effectivePublishTime = publishDate != null ? publishDate : LocalDateTime.now(effectiveClock());
 
-        snapshot = fundSnapshotRepository.save(snapshot);
+        java.util.function.Supplier<FundSnapshot> dbWriteAction = () -> {
+            Optional<FundReport> reportOpt = fundReportRepository
+                    .findByFundIdAndReportDateWithFund(fund.getId(), finalReportDate);
 
-        // 7. ADIM: HER BİR ALT VARLIĞI EŞLE VE 'holdings' TABLOSUNA KAYDET
-        List<Holding> holdingsToSave = new ArrayList<>();
+            FundReport fundReport = reportOpt.orElseGet(() -> {
+                if (reusableShaReport != null) {
+                    reusableShaReport.setReportDate(finalReportDate);
+                    return reusableShaReport;
+                }
+                return FundReport.builder()
+                        .fund(fund)
+                        .reportDate(finalReportDate)
+                        .publishDate(effectivePublishTime)
+                        .pdfUrl((pdfUrl != null && !pdfUrl.isBlank()) ? pdfUrl : "LOCAL_UPLOAD")
+                        .pdfSha256(finalSha)
+                        .status(ReportStatus.PARSED)
+                        .build();
+            });
 
-        for (ParsedHoldingDto itemDto : parsedReport.getHoldings()) {
-            String ticker = itemDto.getTicker() != null ? itemDto.getTicker().trim().toUpperCase(Locale.ROOT) : "";
-            if ("FON".equals(ticker) || "TOPLAM".equals(ticker) || "GRUP".equals(ticker)
-                    || "GENEL".equals(ticker) || "PORTFOY".equals(ticker) || "PORTFOYU".equals(ticker)
-                    || "BORCLAR".equals(ticker) || "ALACAKLAR".equals(ticker) || "HAZIR".equals(ticker)) {
-                log.warn("[PdfImportService] ⚠️ Özet / sahte menkul kıymet satırı filtrelendi: '{}' (Ağırlık: %{})",
-                        ticker, itemDto.getWeightRatio());
-                continue;
+            fundReport.setStatus(ReportStatus.PARSED);
+            if (pdfUrl != null && !pdfUrl.isBlank()) {
+                fundReport.setPdfUrl(pdfUrl);
+            }
+            if (effectiveSha != null && !effectiveSha.isBlank()) {
+                fundReport.setPdfSha256(effectiveSha);
+            }
+            if (publishDate != null) {
+                fundReport.setPublishDate(publishDate);
+            }
+            fundReport = fundReportRepository.save(fundReport);
+
+            Optional<FundSnapshot> existingSnapshotOpt = fundSnapshotRepository.findByReportId(fundReport.getId());
+            FundSnapshot snapshot;
+            if (existingSnapshotOpt.isPresent()) {
+                snapshot = existingSnapshotOpt.get();
+                holdingRepository.deleteBySnapshotId(snapshot.getId());
+            } else {
+                snapshot = new FundSnapshot();
             }
 
-            // 3 Kademeli Akıllı Eşleme Motoru çalıştırılır
-            Instrument instrument = resolveOrCreateInstrument(itemDto);
+            snapshot.setFund(fund);
+            snapshot.setReport(fundReport);
+            snapshot.setSnapshotDate(finalReportDate);
+            snapshot.setTotalNetAssetValue(finalTnv);
+            snapshot.setStockRatio(finalStockRatio);
+            snapshot.setViopCashRatio(finalViopRatio);
+            snapshot.setIsSuspicious(finalSuspicious);
 
-            // Ağırlık oranını veritabanı DECIMAL(6,4) sınırına ölçekle
-            BigDecimal weightRatio = itemDto.getWeightRatio() != null
-                    ? itemDto.getWeightRatio().setScale(4, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO;
+            snapshot = fundSnapshotRepository.save(snapshot);
 
-            Holding holding = Holding.builder()
-                    .snapshot(snapshot)
-                    .instrument(instrument)
-                    .nominalAmount(itemDto.getNominalAmount())
-                    .unitCost(itemDto.getUnitCost())
-                    .reportPrice(itemDto.getReportPrice())
-                    .totalValue(itemDto.getTotalValue() != null ? itemDto.getTotalValue() : BigDecimal.ZERO)
-                    .weightRatio(weightRatio)
-                    .isShort(itemDto.getIsShort() != null && itemDto.getIsShort())
-                    .build();
+            List<Holding> holdingsToSave = new ArrayList<>(validHoldingDtos.size());
+            for (ParsedHoldingDto itemDto : validHoldingDtos) {
+                Instrument instrument = resolveOrCreateInstrument(itemDto);
+                BigDecimal weightRatio = itemDto.getWeightRatio() != null
+                        ? itemDto.getWeightRatio().setScale(4, RoundingMode.HALF_UP)
+                        : BigDecimal.ZERO;
 
-            holdingsToSave.add(holding);
-        }
-
-        holdingRepository.saveAll(holdingsToSave);
-
-        log.info("[PdfImportService] Başarıyla tamamlandı: Fon='{}', Tarih={}, Toplam TNV={}, Kaydedilen Holding={}",
-                normalizedCode, snapshot.getSnapshotDate(), snapshot.getTotalNetAssetValue(), holdingsToSave.size());
-
-        // Yeni PDF eklendiğinde anında günlük tahmini hesapla, alt varlıkların oran ve
-        // getirilerini db'ye (estimate_runs, estimate_details) yaz
-        if (returnCalculationService != null) {
-            try {
-                log.info("[PdfImportService] ⚡ Yeni PDF içe aktarıldı, anlık getiri motoru tetikleniyor: Fon='{}'",
-                        normalizedCode);
-                returnCalculationService.calculateAndSave(snapshot);
-            } catch (Exception e) {
-                log.warn(
-                        "[PdfImportService] Anlık getiri hesaplaması sırasında uyarı (snapshot güvenle kaydedildi): {}",
-                        e.getMessage());
+                holdingsToSave.add(Holding.builder()
+                        .snapshot(snapshot)
+                        .instrument(instrument)
+                        .nominalAmount(itemDto.getNominalAmount())
+                        .unitCost(itemDto.getUnitCost())
+                        .reportPrice(itemDto.getReportPrice())
+                        .totalValue(itemDto.getTotalValue() != null ? itemDto.getTotalValue() : BigDecimal.ZERO)
+                        .weightRatio(weightRatio)
+                        .isShort(itemDto.getIsShort() != null && itemDto.getIsShort())
+                        .build());
             }
-        }
 
-        // Yeni PDF geldiğinde eski backtest önbelleğini geçersiz kıl (Eviction)
-        if (backtestCacheService != null) {
-            try {
-                backtestCacheService.evict(normalizedCode);
-                log.info(
-                        "[PdfImportService] Fon '{}' için yeni snapshot yüklendiğinden eski backtest önbelleği temizlendi.",
-                        normalizedCode);
-            } catch (Exception e) {
-                log.warn("[PdfImportService] Backtest önbelleği temizlenirken hata: {}", e.getMessage());
+            holdingRepository.saveAll(holdingsToSave);
+
+            log.info("[PdfImportService] Başarıyla tamamlandı: Fon='{}', Tarih={}, Toplam TNV={}, Kaydedilen Holding={}",
+                    normalizedCode, snapshot.getSnapshotDate(), snapshot.getTotalNetAssetValue(), holdingsToSave.size());
+
+            if (eventPublisher != null) {
+                eventPublisher.publishEvent(new PdfReportImportedEvent(snapshot.getId(), normalizedCode));
             }
-        }
+            return snapshot;
+        };
 
-        return new PdfImportResult(snapshot, false);
+        FundSnapshot savedSnapshot = transactionManager != null
+                ? new TransactionTemplate(transactionManager).execute(status -> dbWriteAction.get())
+                : dbWriteAction.get();
+
+        return new PdfImportResult(savedSnapshot, false);
     }
 
     /**
-     * Kolaylık metodu: URL ve SHA-256 olmadan yerel dosyaları içe aktarırken
-     * kullanılır.
+     * Kolaylık metodu: URL ve SHA-256 olmadan yerel dosyaları içe aktarırken kullanılır.
      */
-    @Transactional
     public FundSnapshot importPdfReport(byte[] pdfContent, String fundCode) throws Exception {
         return importPdfReport(pdfContent, fundCode, null, null, null);
     }
 
     /**
-     * 3 Kademeli Akıllı Eşleme Algoritması (Cascade Matching):
-     * 
-     * 1. Kademe: Borsa Kodu (Ticker) ile doğrudan arama (Örn: "THYAO", "AKBNK")
-     * 2. Kademe: ISIN Kodu ile arama (Örn: "TRATHYAO91M5")
-     * 3. Kademe: 'instrument_aliases' sözlük tablosu (Örn: "TURK HAVA YOLLARI
-     * A.O.")
-     * 
-     * Hiçbiri eşleşmezse: Yeni bir Instrument ve onay bekleyen InstrumentAlias
-     * oluşturur.
+     * Varlığı sırasıyla ticker, ISIN ve alias sözlüğü üzerinden eşler; eşleşmezse yeni enstrüman ve onaysız alias oluşturur.
      */
     private Instrument resolveOrCreateInstrument(ParsedHoldingDto item) {
-        String ticker = item.getTicker();
-        String isin = item.getIsinCode();
-        String rawName = item.getSecurityName();
+        String ticker = item.getTicker() != null ? truncate(item.getTicker().trim().toUpperCase(Locale.ROOT), 20) : null;
+        String isin = (item.getIsinCode() != null && !item.getIsinCode().isBlank())
+                ? truncate(item.getIsinCode().trim().toUpperCase(Locale.ROOT), 12)
+                : null;
+        String cleanRawName = (item.getSecurityName() != null && !item.getSecurityName().isBlank())
+                ? truncate(item.getSecurityName().trim(), 255)
+                : null;
 
-        // 1. KADEME: Ticker Doğrudan Eşleşme
         if (ticker != null && !ticker.isBlank()) {
-            Optional<Instrument> byTicker = instrumentRepository.findByTicker(ticker.trim().toUpperCase());
+            Optional<Instrument> byTicker = instrumentRepository.findByTicker(ticker);
             if (byTicker.isPresent()) {
                 return byTicker.get();
             }
         }
 
-        // 2. KADEME: ISIN Kodu Eşleşmesi
-        if (isin != null && !isin.isBlank()) {
-            Optional<Instrument> byIsin = instrumentRepository.findByIsinCode(isin.trim().toUpperCase());
+        if (isin != null) {
+            Optional<Instrument> byIsin = instrumentRepository.findByIsinCode(isin);
             if (byIsin.isPresent()) {
                 return byIsin.get();
             }
         }
 
-        // 3. KADEME: InstrumentAlias Sözlük Arama
-        if (rawName != null && !rawName.isBlank()) {
-            Optional<InstrumentAlias> byAlias = instrumentAliasRepository.findByRawNameWithInstrument(rawName.trim());
+        if (cleanRawName != null) {
+            Optional<InstrumentAlias> byAlias = instrumentAliasRepository.findByRawNameWithInstrument(cleanRawName);
             if (byAlias.isPresent() && byAlias.get().getInstrument() != null) {
                 return byAlias.get().getInstrument();
             }
         }
 
-        // EŞLEŞME BULUNAMADI: Otomatik Yeni Enstrüman Üretimi ve Admin Onay Kaydı
         String effectiveTicker = (ticker != null && !ticker.isBlank())
-                ? ticker.trim().toUpperCase()
-                : (isin != null ? isin.trim().toUpperCase() : "UNK_" + UUID.randomUUID().toString().substring(0, 6));
+                ? ticker
+                : (isin != null ? isin : "UNK_" + UUID.randomUUID().toString().substring(0, 6));
 
         AssetClass assetClass = item.getAssetClassHint() != null ? item.getAssetClassHint() : AssetClass.EQUITY;
 
         Instrument newInstrument = Instrument.builder()
-                .ticker(effectiveTicker)
+                .ticker(truncate(effectiveTicker, 20))
                 .isinCode(isin)
-                .title(rawName != null ? rawName : effectiveTicker)
+                .title(cleanRawName != null ? cleanRawName : effectiveTicker)
                 .assetClass(assetClass)
                 .currency("TRY")
                 .build();
@@ -405,85 +439,49 @@ public class PdfImportService {
         log.info("[PdfImportService] Yeni enstrüman kataloğa eklendi: Ticker='{}', ISIN='{}', Varlık Sınıfı='{}'",
                 effectiveTicker, isin, assetClass);
 
-        // Gelecekte aynı kirli unvan geldiğinde tanımak için InstrumentAlias kaydı aç
-        if (rawName != null && !rawName.isBlank()) {
+        if (cleanRawName != null && instrumentAliasRepository.findByRawNameWithInstrument(cleanRawName).isEmpty()) {
             InstrumentAlias alias = InstrumentAlias.builder()
-                    .rawName(rawName.trim())
+                    .rawName(cleanRawName)
                     .instrument(newInstrument)
-                    .isApproved(true) // Sistem otomatik türetti
-                    .matchConfidence(BigDecimal.valueOf(1.00))
+                    .isApproved(false)
+                    .matchConfidence(new BigDecimal("0.85"))
                     .build();
-            try {
-                instrumentAliasRepository.save(alias);
-            } catch (Exception e) {
-                log.debug("[PdfImportService] Alias zaten kayıtlı olabilir: {}", rawName);
-            }
+            instrumentAliasRepository.save(alias);
         }
 
         return newInstrument;
     }
 
-    /**
-     * Finansal Tutarlılık Kontrolü (Sanity Check).
-     * 
-     * PDF'ten okunan verilerde mantıksal bozukluk var mı kontrol eder:
-     * 1. TNV sıfır veya negatif mi?
-     * 2. Ağırlıkların toplamı %80'in çok altında veya %125'in çok üzerinde mi?
-     */
-    private boolean performSanityCheck(ParsedPortfolioReportDto report) {
-        if (report.getTotalNetAssetValue() == null || report.getTotalNetAssetValue().compareTo(BigDecimal.ZERO) <= 0) {
-            log.warn("[SanityCheck] Şüpheli Rapor: Fon='{}' TNV sıfır veya negatif!", report.getFundCode());
-            return true;
+    private static String truncate(String value, int maxLen) {
+        if (value == null || value.length() <= maxLen) {
+            return value;
         }
-
-        BigDecimal totalWeight = BigDecimal.ZERO;
-        boolean hasViop = false;
-
-        if (report.getViopCashRatio() != null && report.getViopCashRatio().compareTo(BigDecimal.ZERO) > 0) {
-            hasViop = true;
-        }
-
-        for (ParsedHoldingDto h : report.getHoldings()) {
-            if (h.getWeightRatio() != null) {
-                totalWeight = totalWeight.add(h.getWeightRatio());
-            }
-            if (h.getAssetClassHint() == AssetClass.VIOP
-                    || (h.getTicker() != null && h.getTicker().toUpperCase(Locale.ROOT).startsWith("F_"))) {
-                hasViop = true;
-            }
-        }
-
-        // VİOP ve türev pozisyonu içeren fonlarda kaldıraç ve nominal büyüklük
-        // nedeniyle üst sınır %160'a esnetilir.
-        // Standart spot hisse fonlarında ise kabul edilebilir normal dağılım aralığı:
-        // %80 - %125'tir.
-        BigDecimal maxAllowedWeight = hasViop ? BigDecimal.valueOf(1.60) : BigDecimal.valueOf(1.25);
-        BigDecimal minAllowedWeight = BigDecimal.valueOf(0.80);
-
-        if (totalWeight.compareTo(minAllowedWeight) < 0 || totalWeight.compareTo(maxAllowedWeight) > 0) {
-            log.warn(
-                    "[SanityCheck] Şüpheli Portföy Dağılımı: Fon='{}', Toplam Ağırlık={}% (Beklenen aralık: %{} - %{}, VİOP Mevcut Mu={})",
-                    report.getFundCode(),
-                    totalWeight.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
-                    minAllowedWeight.multiply(BigDecimal.valueOf(100)),
-                    maxAllowedWeight.multiply(BigDecimal.valueOf(100)),
-                    hasViop);
-            return true;
-        }
-
-        return false;
+        return value.substring(0, maxLen);
     }
 
-    /**
-     * PDF içeriğini veritabanına yazmadan ayrıştırır ve yapılandırılmış rapor nesnesini döner.
-     * Bu metot, rapor dönemi (reportDate) ve varlık ön kontrollerinde kullanılır.
-     *
-     * @param pdfContent Ham PDF baytları
-     * @param fundCode   Fon kodu (örn: "TTE", "KHA", "ICZ")
-     * @return Ayrıştırılmış rapor paketi (ParsedPortfolioReportDto)
-     * @throws Exception Ayrıştırma hatası durumunda
-     */
+    private static String computeSha256(byte[] data) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hashBytes = digest.digest(data != null ? data : new byte[0]);
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : hashBytes) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algoritması JVM'de bulunamadı", e);
+        }
+    }
+
+    private boolean performSanityCheck(ParsedPortfolioReportDto report) {
+        return ReportQualityEvaluator.isSuspicious(report);
+    }
+
     public ParsedPortfolioReportDto parsePortfolioReport(byte[] pdfContent, String fundCode) throws Exception {
+        return parsePortfolioReport(pdfContent, fundCode, null);
+    }
+
+    public ParsedPortfolioReportDto parsePortfolioReport(byte[] pdfContent, String fundCode, LocalDate kapPublishDate) throws Exception {
         if (pdfContent == null || pdfContent.length == 0) {
             throw new IllegalArgumentException("Ayrıştırılacak PDF içeriği boş olamaz: " + fundCode);
         }
@@ -493,20 +491,17 @@ public class PdfImportService {
         String normalizedCode = fundCode.trim().toUpperCase(Locale.ROOT);
         Optional<Fund> fundOpt = fundRepository.findByCode(normalizedCode);
         String manager = fundOpt.map(Fund::getManager).orElse(null);
-        return pdfParserFactory.parseWithFallback(pdfContent, normalizedCode, manager);
+        return pdfParserFactory.parseWithFallback(pdfContent, normalizedCode, manager, kapPublishDate);
+    }
+
+    public PdfPreviewResponse previewPdfReport(byte[] pdfContent, String fundCode) throws Exception {
+        return previewPdfReport(pdfContent, fundCode, null);
     }
 
     /**
-     * PDF dosyasını veritabanına hiçbir şey kaydetmeden analiz eder (Dry-Run
-     * Preview).
-     * Ayrıştırılan varlık sınıflarını (Hisse, VİOP, Repo, Bono), oranları ve
-     * seçilen stratejiyi döner.
-     *
-     * @param pdfContent Ham PDF baytları
-     * @param fundCode   Fon kodu (Örn: "THF", "TTE", "TI2")
-     * @return Zengin önizleme DTO'su (Asset Breakdown, Varlık Listesi, Strateji)
+     * PDF'i veritabanına yazmadan ayrıştırır; varlık kırılımı ve tutarlılık kontrolleriyle önizleme yanıtı üretir.
      */
-    public PdfPreviewResponse previewPdfReport(byte[] pdfContent, String fundCode) throws Exception {
+    public PdfPreviewResponse previewPdfReport(byte[] pdfContent, String fundCode, LocalDate kapPublishDate) throws Exception {
         if (pdfContent == null || pdfContent.length == 0) {
             throw new IllegalArgumentException("Önizleme yapılacak PDF içeriği boş olamaz: " + fundCode);
         }
@@ -522,16 +517,14 @@ public class PdfImportService {
         String manager = fundOpt.map(Fund::getManager).orElse(null);
         String fundTitle = fundOpt.map(Fund::getTitle).orElse(normalizedCode);
 
-        // Fabrikadan uygun stratejiyi Content Sniffing ve Kademeli Fallback ile
-        // çalıştır
-        ParsedPortfolioReportDto parsedReport = pdfParserFactory.parseWithFallback(pdfContent, normalizedCode, manager);
+        ParsedPortfolioReportDto parsedReport = pdfParserFactory.parseWithFallback(
+                pdfContent, normalizedCode, manager, kapPublishDate);
 
         if (parsedReport == null || parsedReport.getHoldings() == null || parsedReport.getHoldings().isEmpty()) {
             throw new IllegalStateException(
                     "PDF ayrıştırıldı ancak portföyde hiçbir varlık bulunamadı: " + normalizedCode);
         }
 
-        // Varlık Sınıfı Kırılımı (Asset Breakdown)
         int eqCount = 0, viopCount = 0, depCount = 0, bondCount = 0, otherCount = 0;
         BigDecimal eqWeight = BigDecimal.ZERO;
         BigDecimal viopWeight = BigDecimal.ZERO;
@@ -590,11 +583,13 @@ public class PdfImportService {
                                 RoundingMode.HALF_UP)
                         : null;
 
-        // Sanity Check Değerlendirmesi
         boolean sanityPassed = true;
         String sanityMessage = "Veri bütünlüğü doğrulandı. Portföy güvenle içe aktarılabilir.";
 
-        if (totalWeight.compareTo(new BigDecimal("0.60")) < 0) {
+        if (parsedReport.getReportDate() == null) {
+            sanityPassed = false;
+            sanityMessage = "UYARI: PDF içinden rapor dönemi tarihi tespit edilemedi. İçe aktarma engellenecektir.";
+        } else if (!ReportQualityEvaluator.hasMinimumHoldings(parsedReport) || totalWeight.compareTo(new BigDecimal("0.60")) < 0) {
             sanityPassed = false;
             sanityMessage = String.format(
                     "DİKKAT: Toplam portföy ağırlığı (%%%s) çok düşük! Tablodan eksik satır okunmuş olabilir.",
@@ -659,7 +654,7 @@ public class PdfImportService {
         return PdfPreviewResponse.builder()
                 .fundCode(normalizedCode)
                 .fundTitle(fundTitle)
-                .reportDate(parsedReport.getReportDate() != null ? parsedReport.getReportDate() : LocalDate.now())
+                .reportDate(parsedReport.getReportDate())
                 .totalNetAssetValue(previewTnv)
                 .detectedParserStrategy(
                         parsedReport.getParserStrategyName() != null ? parsedReport.getParserStrategyName()

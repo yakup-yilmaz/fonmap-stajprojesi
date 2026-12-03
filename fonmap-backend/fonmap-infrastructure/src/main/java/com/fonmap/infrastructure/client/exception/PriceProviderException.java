@@ -1,10 +1,7 @@
 package com.fonmap.infrastructure.client.exception;
 
 /**
- * Fiyat sağlayıcıları (Yahoo Finance, Bigpara, TCMB) veri çekerken
- * bir ağ veya API hatası aldığında fırlatılan özel çalışma zamanı istisnası.
- * 
- * Bu istisna fırlatıldığında Resilience4j devreye girer (Retry yapar veya Circuit Breaker'ı tetikler).
+ * Dış fiyat sağlayıcılarında ağ veya API hatası oluştuğunda fırlatılan çalışma zamanı istisnası.
  */
 public class PriceProviderException extends RuntimeException {
 

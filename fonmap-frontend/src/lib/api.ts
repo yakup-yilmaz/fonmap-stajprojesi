@@ -1,69 +1,220 @@
-/**
- * FONMAP — Merkezi API İstemcisi (API Client)
- * ============================================
- * Spring Boot 3 backend uç noktalarına tip-güvenli (Type-safe) istekler atar.
- * Zero-Mock prensibi: Yalnızca canlı backend verileri ve resmi KAP entegrasyonu kullanılır.
- */
+/** FONMAP Spring Boot REST API istemcisi. */
 
 import {
   Fund,
+  AssetClass,
+  ConfidenceLevel,
   EstimateResult,
   EstimateDetail,
   BacktestReport,
+  RollingWindowSummary,
+  DailyBacktestRow,
   PendingAlias,
   UploadReportResponse,
   FundReportHistory,
-  FundReportItem,
   PdfPreviewResponse,
   BatchBacktestResult,
+  DeleteFundResponse,
+  RestoreFundResponse,
 } from '@/types/fonmap';
+
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
 
-/**
- * Finansal Zaman Damgası Formatlayıcı
- * Backend'den gelen ham Java LocalDateTime string'lerini ('2026-09-30T19:18:58.4962144')
- * veya zaman verilerini insan gözünün rahat okuyabileceği '19:18:58' formatına dönüştürür.
- */
+interface RawLiveFundCard {
+  fundCode: string;
+  fundTitle: string;
+  manager?: string | null;
+  estimatedReturn?: number | null;
+  officialPrice?: number | null;
+  currentPrice?: number | null;
+  estimatedPrice?: number | null;
+  coverageRatio?: number | null;
+  confidenceLevel?: ConfidenceLevel | null;
+  calculatedAt?: string | null;
+  snapshotDate?: string | null;
+  totalNetAssetValue?: number | null;
+  stockRatio?: number | null;
+  viopCashRatio?: number | null;
+}
+
+interface RawContributorItem {
+  ticker: string;
+  title?: string | null;
+  assetClass?: string | null;
+  effectiveWeight?: number | null;
+  assetReturn?: number | null;
+  weightedContribution?: number | null;
+  isShort?: boolean | null;
+}
+
+interface RawFundEstimateDetail extends RawLiveFundCard {
+  leaders?: RawContributorItem[] | null;
+  laggards?: RawContributorItem[] | null;
+  allHoldings?: RawContributorItem[] | null;
+}
+
+interface RawRollingWindowSummary {
+  windowLabel?: string;
+  daysCount?: number;
+  meanAbsoluteError?: number;
+  rootMeanSquaredError?: number;
+  directionalAccuracy?: number;
+  successRate?: number;
+}
+
+interface RawBacktestDailyRecord {
+  date: string;
+  previousTefasPrice?: number | null;
+  actualTefasPrice?: number | null;
+  estimatedTefasPrice?: number | null;
+  estimatedReturn?: number | null;
+  predictedReturn?: number | null;
+  actualReturn?: number | null;
+  errorDiff?: number | null;
+  absoluteError?: number | null;
+  directionMatched?: boolean | null;
+  toleranceStatus?: string | null;
+  snapshotTransitionDay?: boolean | null;
+  transitionRemark?: string | null;
+}
+
+interface RawBacktestReport {
+  status?: 'SUCCESS' | 'INSUFFICIENT_HISTORY' | 'NO_DATA';
+  message?: string | null;
+  minDaysRequired?: number;
+  fundCode?: string;
+  fundTitle?: string;
+  fundCategory?: string;
+  category?: string;
+  startDate?: string;
+  endDate?: string;
+  totalDays?: number;
+  totalDaysTested?: number;
+  availableSnapshotCount?: number;
+  earliestTestableDate?: string | null;
+  latestTestableDate?: string | null;
+  snapshotTransitionLogs?: string[];
+  chainStatus?: 'VALID' | 'MISSING_LATEST_SNAPSHOT' | 'INTERMEDIATE_GAP_DETECTED';
+  requiresNewerSnapshot?: boolean;
+  integrityWarningMessage?: string | null;
+  safeSimulationEndDate?: string | null;
+  oneWeekSummary?: RawRollingWindowSummary | null;
+  oneMonthSummary?: RawRollingWindowSummary | null;
+  twoMonthsSummary?: RawRollingWindowSummary | null;
+  mae?: number | null;
+  meanAbsoluteError?: number | null;
+  rmse?: number | null;
+  rootMeanSquaredError?: number | null;
+  directionalAccuracy?: number | null;
+  overallSuccessRate?: number | null;
+  successRate?: number | null;
+  certifiedDaysCount?: number;
+  missingDaysCount?: number;
+  perfectDaysCount?: number;
+  acceptableDaysCount?: number;
+  anomalyDaysCount?: number;
+  dailyComparisons?: DailyBacktestRow[];
+  dailyRecords?: RawBacktestDailyRecord[];
+}
+
+interface RawPendingAlias {
+  id: number;
+  rawName: string;
+  mappedTicker?: string | null;
+  matchedTicker?: string | null;
+  mappedTitle?: string | null;
+  matchedTitle?: string | null;
+  confidence?: number | null;
+  matchConfidence?: number | null;
+  createdAt?: string | null;
+}
+
+const VALID_ASSET_CLASSES: ReadonlySet<string> = new Set([
+  'EQUITY',
+  'VIOP',
+  'FX',
+  'COMMODITY',
+  'BOND',
+  'DEPOSIT',
+  'FUND',
+]);
+
+function normalizeAssetClass(raw?: string | null): AssetClass {
+  const upper = (raw || 'EQUITY').trim().toUpperCase();
+  return VALID_ASSET_CLASSES.has(upper) ? (upper as AssetClass) : 'EQUITY';
+}
+
+/** Backend LocalDateTime veya saat dizgisini 'HH:mm:ss' (TSİ) biçimine çevirir. */
 export function formatCalculationTime(timeStr?: string | null): string {
-  if (!timeStr) {
-    return new Date().toLocaleTimeString('tr-TR', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
+  if (!timeStr || !timeStr.trim()) {
+    return '—';
   }
 
-  // Eğer ISO formatındaysa (örn: '2026-09-30T19:18:58.4962144')
-  if (timeStr.includes('T')) {
+  const trimmed = timeStr.trim();
+
+  if (trimmed.includes('T')) {
     try {
-      const timePart = timeStr.split('T')[1];
+      const hasOffset = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed);
+      if (hasOffset) {
+        const parsed = new Date(trimmed);
+        if (!Number.isNaN(parsed.getTime())) {
+          return parsed.toLocaleTimeString('tr-TR', {
+            timeZone: 'Europe/Istanbul',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+        }
+      }
+      const timePart = trimmed.split('T')[1];
       if (timePart) {
         return timePart.split('.')[0].slice(0, 8);
       }
     } catch {
-      // Hata durumunda aşağıdaki formata devam
+      // fallback
     }
   }
 
-  // Eğer saat dakika saniye formatındaysa (örn: '19:18:58.123')
-  if (timeStr.includes(':')) {
-    return timeStr.split('.')[0].slice(0, 8);
+  if (trimmed.includes(':')) {
+    return trimmed.split('.')[0].slice(0, 8);
   }
 
-  return timeStr;
+  return trimmed;
 }
 
-/**
- * 1. Tüm Aktif Fonların Listesini Getirir
- */
+async function extractApiErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return fallback;
+    try {
+      const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
+      if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message;
+      }
+      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error;
+      }
+    } catch {
+      // düz metin yanıtı
+    }
+    return text;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function fetchActiveFunds(): Promise<Fund[]> {
   try {
     const res = await fetch(`${API_BASE_URL}/funds`, {
       cache: 'no-store',
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: Fon listesi alınamadı`);
-    return await res.json();
+    if (!res.ok) throw new Error(await extractApiErrorMessage(res, `HTTP ${res.status}: Fon listesi alınamadı`));
+    const raw: Array<Omit<Fund, 'isActive'> & { isActive?: boolean }> = await res.json();
+    return raw.map((f) => ({
+      ...f,
+      isActive: f.isActive ?? true,
+    }));
   } catch (error) {
     console.warn('[API] Backend fon listesine ulaşılamadı:', error);
     throw error;
@@ -76,14 +227,9 @@ export const OFFICIAL_MANAGERS: Record<string, string> = {
   ICZ: 'Ak Portföy Yönetimi A.Ş.',
 };
 
-/**
- * Borsa İstanbul Pay Piyasası Seans Kontrolü
- * BIST Pay Piyasası Hafta İçi 09:55 - 18:10 saatleri arasında açıktır.
- * 18:10'dan sonra piyasa kapalıdır ve resmi kapanış fiyatları dondurulur.
- */
+/** BIST Pay Piyasası seans kontrolü (Europe/Istanbul: hafta içi 09:55 - 18:10). */
 export function isMarketOpen(now: Date = new Date()): boolean {
   try {
-    // BIST seansı kullanıcının yerel tarayıcı saatine değil, resmi Europe/Istanbul (TSİ) saatine bağlıdır
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone: 'Europe/Istanbul',
       weekday: 'short',
@@ -111,12 +257,13 @@ export function isMarketOpen(now: Date = new Date()): boolean {
   }
 }
 
-// Canlı verilerin bellekte saklanması (Ağ gecikmesinde eski mock'a düşmeyi engeller)
+// Sayfa geçişlerinde anlık render için bellek önbelleği
 let cachedLiveEstimates: EstimateResult[] = [];
 
-/**
- * Bellekteki güncel tahmin kaydını döner (Sayfa geçişlerinde anında render için)
- */
+export function clearCachedLiveEstimates(): void {
+  cachedLiveEstimates = [];
+}
+
 export function getCachedEstimate(fundCode: string): EstimateResult | undefined {
   const code = fundCode.trim().toUpperCase();
   return cachedLiveEstimates.find((e) => e.fundCode.toUpperCase() === code);
@@ -126,9 +273,6 @@ export function getAllCachedEstimates(): EstimateResult[] {
   return cachedLiveEstimates;
 }
 
-/**
- * 2. Tüm Fonlar İçin En Son Gün İçi Tahmin Sonuçlarını Getirir (Canlı Kart Izgarası)
- */
 export async function fetchLatestEstimates(
   force: boolean = false
 ): Promise<EstimateResult[]> {
@@ -139,25 +283,21 @@ export async function fetchLatestEstimates(
     const res = await fetch(url, {
       cache: 'no-store',
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: Tahminler alınamadı`);
-    const liveCards = await res.json();
+    if (!res.ok) throw new Error(await extractApiErrorMessage(res, `HTTP ${res.status}: Tahminler alınamadı`));
+    const liveCards: RawLiveFundCard[] = await res.json();
 
-    // Her fon için canlı verileri eşle (canlı yanıta asla mock sızdırılmaz)
-    const mapped: EstimateResult[] = liveCards.map((card: any) => {
-      const code = card.fundCode.toUpperCase();
+    const mapped: EstimateResult[] = (Array.isArray(liveCards) ? liveCards : []).map((card) => {
+      const code = (card.fundCode || '').toUpperCase();
 
       return {
         fundCode: card.fundCode,
         fundTitle: card.fundTitle,
-        manager:
-          card.manager ||
-          OFFICIAL_MANAGERS[code] ||
-          '—',
-        estimatedReturn: card.estimatedReturn,
+        manager: card.manager || OFFICIAL_MANAGERS[code] || '—',
+        estimatedReturn: Number(card.estimatedReturn ?? 0),
         currentPrice: card.officialPrice ?? card.currentPrice ?? null,
         estimatedPrice: card.estimatedPrice ?? null,
-        coverageRatio: card.coverageRatio,
-        confidenceLevel: card.confidenceLevel,
+        coverageRatio: Number(card.coverageRatio ?? 0),
+        confidenceLevel: card.confidenceLevel || 'LOW',
         calculatedAt: formatCalculationTime(card.calculatedAt),
         snapshotDate: card.snapshotDate || null,
         totalNetAssetValue: card.totalNetAssetValue ?? null,
@@ -167,20 +307,14 @@ export async function fetchLatestEstimates(
       };
     });
 
-    if (mapped.length > 0) {
-      cachedLiveEstimates = mapped;
-    }
+    cachedLiveEstimates = mapped;
     return mapped;
   } catch (error) {
     console.warn('[API] Backend tahmin servisine ulaşılamadı:', error);
-    // Hata sessizce yutulmaz ve bayat veri taze gibi maskelenmez; ekranın gerçek durumu bilmesi için fırlatılır
     throw error;
   }
 }
 
-/**
- * 3. Tek Bir Fonun Detaylı Gün İçi Tahmini ve Varlık Katkılarını Getirir
- */
 export async function fetchFundEstimate(
   fundCode: string
 ): Promise<EstimateResult | null> {
@@ -191,34 +325,42 @@ export async function fetchFundEstimate(
       { cache: 'no-store' }
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}: Fon tahmini bulunamadı`);
-    const data = await res.json();
+    const data: RawFundEstimateDetail = await res.json();
 
-    // Backend ContributorItem listesini frontend EstimateDetail'e dönüştür
-    const mapContributor = (item: any): EstimateDetail => ({
+    const mapContributor = (item: RawContributorItem): EstimateDetail => ({
       instrumentTicker: item.ticker,
-      instrumentTitle: item.title,
-      assetClass: item.assetClass || 'EQUITY',
-      effectiveWeight: item.effectiveWeight,
-      assetReturn: item.assetReturn,
-      weightedContribution: item.weightedContribution,
+      instrumentTitle: item.title || item.ticker,
+      assetClass: normalizeAssetClass(item.assetClass),
+      effectiveWeight: Number(item.effectiveWeight ?? 0),
+      assetReturn: Number(item.assetReturn ?? 0),
+      weightedContribution: Number(item.weightedContribution ?? 0),
+      isShort: Boolean(item.isShort),
     });
 
-    const leaders = (data.leaders || []).map(mapContributor);
-    const laggards = (data.laggards || []).map(mapContributor);
-    const allDetails = [...leaders, ...laggards];
+    let allDetails: EstimateDetail[];
+    if (Array.isArray(data.allHoldings) && data.allHoldings.length > 0) {
+      allDetails = data.allHoldings.map(mapContributor);
+    } else {
+      const seen = new Set<string>();
+      allDetails = [...(data.leaders || []), ...(data.laggards || [])]
+        .map(mapContributor)
+        .filter((d) => {
+          const key = `${d.instrumentTicker}|${d.assetClass}|${Boolean(d.isShort)}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+    }
 
     return {
       fundCode: data.fundCode,
       fundTitle: data.fundTitle,
-      manager:
-        data.manager ||
-        OFFICIAL_MANAGERS[cleanCode] ||
-        '—',
-      estimatedReturn: data.estimatedReturn,
+      manager: data.manager || OFFICIAL_MANAGERS[cleanCode] || '—',
+      estimatedReturn: Number(data.estimatedReturn ?? 0),
       currentPrice: data.currentPrice ?? data.officialPrice ?? null,
       estimatedPrice: data.estimatedPrice ?? null,
-      coverageRatio: data.coverageRatio,
-      confidenceLevel: data.confidenceLevel,
+      coverageRatio: Number(data.coverageRatio ?? 0),
+      confidenceLevel: data.confidenceLevel || 'LOW',
       calculatedAt: formatCalculationTime(data.calculatedAt),
       snapshotDate: data.snapshotDate || null,
       totalNetAssetValue: data.totalNetAssetValue ?? null,
@@ -232,14 +374,25 @@ export async function fetchFundEstimate(
   }
 }
 
-/**
- * 4. Fonun 60 Günlük Geriye Dönük Ekonometrik Backtest Raporunu Getirir
- */
-/**
- * Backend BacktestReportDto nesnesini Frontend BacktestReport arayüzüne tam uyumlu eşler.
- */
-function mapRawBacktestReport(raw: any, code: string): BacktestReport {
+function mapRollingWindow(raw?: RawRollingWindowSummary | null): RollingWindowSummary | null {
+  if (!raw) return null;
+  const dirRaw = Number(raw.directionalAccuracy ?? 0);
+  const succRaw = Number(raw.successRate ?? 0);
   return {
+    windowLabel: raw.windowLabel || '',
+    daysCount: Number(raw.daysCount ?? 0),
+    meanAbsoluteError: Number(raw.meanAbsoluteError ?? 0),
+    rootMeanSquaredError: Number(raw.rootMeanSquaredError ?? 0),
+    directionalAccuracy: dirRaw <= 1 ? dirRaw * 100 : dirRaw,
+    successRate: succRaw <= 1 ? succRaw * 100 : succRaw,
+  };
+}
+
+function mapRawBacktestReport(raw: RawBacktestReport, code: string): BacktestReport {
+  return {
+    status: raw.status,
+    message: raw.message ?? null,
+    minDaysRequired: raw.minDaysRequired,
     fundCode: raw.fundCode || code,
     fundTitle: raw.fundTitle || `${code} Yatırım Fonu`,
     category: raw.fundCategory || raw.category || 'HİSSE SENEDİ YOĞUN',
@@ -254,6 +407,9 @@ function mapRawBacktestReport(raw: any, code: string): BacktestReport {
     requiresNewerSnapshot: Boolean(raw.requiresNewerSnapshot),
     integrityWarningMessage: raw.integrityWarningMessage || null,
     safeSimulationEndDate: raw.safeSimulationEndDate || null,
+    oneWeekSummary: mapRollingWindow(raw.oneWeekSummary),
+    oneMonthSummary: mapRollingWindow(raw.oneMonthSummary),
+    twoMonthsSummary: mapRollingWindow(raw.twoMonthsSummary),
     mae: raw.mae ?? (raw.meanAbsoluteError != null ? Number(raw.meanAbsoluteError) : 0),
     rmse: raw.rmse ?? (raw.rootMeanSquaredError != null ? Number(raw.rootMeanSquaredError) : 0),
     directionalAccuracy: raw.directionalAccuracy != null
@@ -267,12 +423,12 @@ function mapRawBacktestReport(raw: any, code: string): BacktestReport {
     perfectDaysCount: raw.perfectDaysCount ?? 0,
     acceptableDaysCount: raw.acceptableDaysCount ?? 0,
     anomalyDaysCount: raw.anomalyDaysCount ?? 0,
-    dailyComparisons: raw.dailyComparisons || (raw.dailyRecords || []).map((r: any) => ({
+    dailyComparisons: raw.dailyComparisons || (raw.dailyRecords || []).map((r) => ({
       date: r.date,
       previousTefasPrice: r.previousTefasPrice != null ? Number(r.previousTefasPrice) : null,
       actualTefasPrice: r.actualTefasPrice != null ? Number(r.actualTefasPrice) : null,
       estimatedTefasPrice: r.estimatedTefasPrice != null ? Number(r.estimatedTefasPrice) : null,
-      predictedReturn: Number(r.estimatedReturn || r.predictedReturn || 0),
+      predictedReturn: Number(r.estimatedReturn ?? r.predictedReturn ?? 0),
       actualReturn: r.actualReturn != null ? Number(r.actualReturn) : null,
       errorDiff: r.errorDiff != null ? Number(r.errorDiff) : null,
       absoluteError: r.absoluteError != null ? Number(r.absoluteError) : null,
@@ -280,21 +436,20 @@ function mapRawBacktestReport(raw: any, code: string): BacktestReport {
       status: r.actualReturn != null ? 'CONFIRMED' : 'MISSING',
       isPerfect: r.toleranceStatus?.includes('KUSURSUZ') ?? false,
       isAcceptable: r.toleranceStatus?.includes('TOLERANS') ?? false,
-      snapshotTransitionDay: r.snapshotTransitionDay ?? false,
-      transitionRemark: r.transitionRemark ?? null,
+      snapshotTransitionDay: Boolean(r.snapshotTransitionDay),
+      transitionRemark: r.transitionRemark ?? undefined,
     })),
   };
 }
 
-/**
- * 4. Fon İçin Ekonometrik Backtest Raporunu Getirir (Redis L2 Cache Destekli)
- */
 export async function fetchBacktestReport(
   fundCode: string,
   startDate?: string,
   endDate?: string
 ): Promise<BacktestReport | null> {
   const code = fundCode.trim().toUpperCase();
+  if (!code) return null;
+
   try {
     let url = `${API_BASE_URL}/funds/${code}/backtest`;
     const params = new URLSearchParams();
@@ -304,9 +459,8 @@ export async function fetchBacktestReport(
 
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}: Backtest raporu alınamadı`);
-    const raw: any = await res.json();
+    const raw: RawBacktestReport = await res.json();
 
-    // Eğer backend'den hiç kayıt gelmemişse veya dizi boşsa null dön
     if (!raw || (!raw.dailyRecords && !raw.dailyComparisons) || (raw.dailyRecords && raw.dailyRecords.length === 0)) {
       return null;
     }
@@ -318,101 +472,92 @@ export async function fetchBacktestReport(
   }
 }
 
-/**
- * 4.1. Admin İçin Parametreli Backtest Tetikleme (POST /api/v1/admin/backtest/{code}/run)
- */
 export async function triggerBacktestRun(
   fundCode: string,
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  force: boolean = true
 ): Promise<BacktestReport | null> {
   const code = fundCode.trim().toUpperCase();
-  const body: any = {};
+  if (!code) {
+    throw new Error('Simülasyon için geçerli bir fon seçilmelidir.');
+  }
+
+  const body: { startDate?: string; endDate?: string } = {};
   if (startDate) body.startDate = startDate;
   if (endDate) body.endDate = endDate;
 
-  const res = await fetch(`${API_BASE_URL}/admin/backtest/${code}/run`, {
+  const res = await fetch(`${API_BASE_URL}/admin/backtest/${code}/run?force=${force}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: Backtest çalıştırılamadı`);
-  const raw: any = await res.json();
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, `HTTP ${res.status}: Backtest çalıştırılamadı`));
+  }
+  const raw: RawBacktestReport = await res.json();
   return mapRawBacktestReport(raw, code);
 }
 
-/**
- * 4.2. Tüm Aktif Fonların Backtest'ini Toplu Çalıştır (POST /api/v1/admin/backtest/run-all)
- */
-export async function triggerRunAllBacktests(): Promise<BatchBacktestResult> {
-  const res = await fetch(`${API_BASE_URL}/admin/backtest/run-all`, {
+export async function triggerRunAllBacktests(force: boolean = true): Promise<BatchBacktestResult> {
+  const res = await fetch(`${API_BASE_URL}/admin/backtest/run-all?force=${force}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: Toplu backtest simülasyonu çalıştırılamadı`);
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, `HTTP ${res.status}: Toplu backtest simülasyonu çalıştırılamadı`));
+  }
   return await res.json();
 }
 
-/**
- * 5. KAP'tan Otomatik Rapor Keşfet ve İndir (T3.1 & T3.2)
- */
 export async function triggerAutoDiscovery(
   fundCode: string
 ): Promise<UploadReportResponse> {
   const res = await fetch(
-    `${API_BASE_URL}/admin/funds/${fundCode.toUpperCase()}/discover-report`,
+    `${API_BASE_URL}/admin/funds/${fundCode.trim().toUpperCase()}/discover-report`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     }
   );
   if (!res.ok) {
-    let errMessage = 'KAP otomatik keşfi başarısız oldu.';
-    try {
-      const errJson = await res.json();
-      errMessage = errJson.message || errJson.error || errMessage;
-    } catch {
-      const text = await res.text();
-      if (text) errMessage = text;
-    }
-    throw new Error(errMessage);
+    throw new Error(await extractApiErrorMessage(res, 'KAP otomatik keşfi başarısız oldu.'));
   }
+  clearCachedLiveEstimates();
   return await res.json();
 }
 
-/**
- * 6. Onay Bekleyen Kirli Hisse Eşleme Listesini Getirir
- */
 export async function fetchPendingAliases(): Promise<PendingAlias[]> {
   try {
     const res = await fetch(`${API_BASE_URL}/admin/aliases/pending`, {
       cache: 'no-store',
     });
     if (!res.ok) return [];
-    return await res.json();
+    const raw: RawPendingAlias[] = await res.json();
+    return (Array.isArray(raw) ? raw : []).map((item) => ({
+      id: item.id,
+      rawName: item.rawName,
+      mappedTicker: item.mappedTicker ?? item.matchedTicker ?? null,
+      mappedTitle: item.mappedTitle ?? item.matchedTitle ?? null,
+      confidence: item.confidence ?? item.matchConfidence ?? null,
+      createdAt: item.createdAt || '',
+    }));
   } catch (error) {
-    // Sahte alias üretilmez: admin'in var olmayan bir eşlemeyi onaylamasına yol açardı.
     console.warn('[API] Pending alias listesi alınamadı:', error);
     return [];
   }
 }
 
-/**
- * 7. Kirli Hisse Eşleşmesini Onayla
- */
 export async function approveAlias(id: number): Promise<string> {
   const res = await fetch(`${API_BASE_URL}/admin/aliases/${id}/approve`, {
     method: 'POST',
   });
   if (!res.ok) {
-    throw new Error('Alias onaylanamadı.');
+    throw new Error(await extractApiErrorMessage(res, 'Alias onaylanamadı.'));
   }
   return await res.text();
 }
 
-/**
- * 8. Manuel KAP Dağılım Raporu PDF Yükleme
- */
 export async function uploadPdfReport(
   fundCode: string,
   file: File
@@ -421,23 +566,19 @@ export async function uploadPdfReport(
   formData.append('file', file);
 
   const res = await fetch(
-    `${API_BASE_URL}/admin/funds/${fundCode.toUpperCase()}/upload-report`,
+    `${API_BASE_URL}/admin/funds/${fundCode.trim().toUpperCase()}/upload-report`,
     {
       method: 'POST',
       body: formData,
     }
   );
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || 'PDF yükleme başarısız oldu.');
+    throw new Error(await extractApiErrorMessage(res, 'PDF yükleme başarısız oldu.'));
   }
+  clearCachedLiveEstimates();
   return await res.json();
 }
 
-/**
- * 9. Yeni Takip Fonu Ekle & Anında KAP Dağılım Raporunu İndir
- * Şartname T3.1 / T3.2: Fon sisteme tanımlandığı anda KAP taranarak en son portföy dağılım raporu çekilir.
- */
 export interface CreateFundResult extends Fund {
   reportDiscovered?: boolean;
   message?: string;
@@ -445,8 +586,8 @@ export interface CreateFundResult extends Fund {
 
 export async function createFund(data: {
   code: string;
-  title: string;
-  manager: string;
+  title?: string;
+  manager?: string;
   annualFeeRatio: number;
   displayOrder?: number;
   autoDiscover?: boolean;
@@ -460,34 +601,23 @@ export async function createFund(data: {
     }),
   });
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || 'Fon oluşturulamadı.');
+    throw new Error(await extractApiErrorMessage(res, 'Fon oluşturulamadı.'));
+  }
+  clearCachedLiveEstimates();
+  return await res.json();
+}
+
+export async function fetchFundReportHistory(fundCode: string): Promise<FundReportHistory> {
+  const cleanCode = fundCode.trim().toUpperCase();
+  const res = await fetch(`${API_BASE_URL}/admin/funds/${cleanCode}/reports`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, `Rapor geçmişi alınamadı: HTTP ${res.status}`));
   }
   return await res.json();
 }
 
-/**
- * 10. Fonun Aktif ve Geçmiş KAP Rapor Dosyaları Dökümünü Getirir
- */
-export async function fetchFundReportHistory(fundCode: string): Promise<FundReportHistory | null> {
-  const cleanCode = fundCode.trim().toUpperCase();
-  try {
-    const res = await fetch(`${API_BASE_URL}/admin/funds/${cleanCode}/reports`, {
-      cache: 'no-store'
-    });
-    if (!res.ok) {
-      throw new Error(`Rapor geçmişi alınamadı: HTTP ${res.status}`);
-    }
-    return await res.json();
-  } catch (error) {
-    console.warn(`[API] '${cleanCode}' için rapor geçmişi çekilemedi:`, error);
-    return null;
-  }
-}
-
-/**
- * 11. Diskteki Örnek/Arşiv Dosyasını Yükle ve Devreye Al
- */
 export async function loadDiskReportFile(
   fundCode: string,
   fileName: string
@@ -496,35 +626,29 @@ export async function loadDiskReportFile(
   const res = await fetch(
     `${API_BASE_URL}/admin/funds/${cleanCode}/load-disk-file?fileName=${encodeURIComponent(fileName)}`,
     {
-      method: 'POST'
+      method: 'POST',
     }
   );
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(err || 'Disk dosyası yüklenemedi.');
+    throw new Error(await extractApiErrorMessage(res, 'Disk dosyası yüklenemedi.'));
   }
+  clearCachedLiveEstimates();
   return await res.json();
 }
 
-
-/**
- * 9. KAP Raporu Dry-Run Önizleme (Veritabanına Yazmaz)
- */
+/** Veritabanına yazmadan KAP raporunu dry-run önizler. */
 export async function previewKapReport(fundCode: string): Promise<PdfPreviewResponse> {
   const cleanCode = fundCode.trim().toUpperCase();
   const res = await fetch(`${API_BASE_URL}/admin/funds/${cleanCode}/preview-kap`, {
     method: 'POST',
   });
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || 'KAP raporu önizlenemedi.');
+    throw new Error(await extractApiErrorMessage(res, 'KAP raporu önizlenemedi.'));
   }
   return await res.json();
 }
 
-/**
- * 10. Manuel PDF Raporu Dry-Run Önizleme (Veritabanına Yazmaz)
- */
+/** Veritabanına yazmadan yerel PDF raporunu dry-run önizler. */
 export async function previewPdfReport(fundCode: string, file: File): Promise<PdfPreviewResponse> {
   const cleanCode = fundCode.trim().toUpperCase();
   const formData = new FormData();
@@ -535,16 +659,15 @@ export async function previewPdfReport(fundCode: string, file: File): Promise<Pd
     body: formData,
   });
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || 'PDF raporu önizlenemedi.');
+    throw new Error(await extractApiErrorMessage(res, 'PDF raporu önizlenemedi.'));
   }
   return await res.json();
 }
 
-/**
- * 11. TEFAS Künyesi ve Kurucu Şirket (PYŞ) Otomatik Keşfi
- */
-export async function sniffTefasProfile(fundCode: string): Promise<{
+export async function sniffTefasProfile(
+  fundCode: string,
+  signal?: AbortSignal
+): Promise<{
   fundCode: string;
   title: string;
   manager: string;
@@ -556,9 +679,10 @@ export async function sniffTefasProfile(fundCode: string): Promise<{
   const clean = fundCode.trim().toUpperCase();
   const res = await fetch(`${API_BASE_URL}/admin/funds/lookup/${clean}`, {
     cache: 'no-store',
+    signal,
   });
   if (!res.ok) {
-    throw new Error('TEFAS künyesi alınamadı.');
+    throw new Error(await extractApiErrorMessage(res, 'TEFAS künyesi alınamadı.'));
   }
   const raw = await res.json();
   return {
@@ -572,3 +696,39 @@ export async function sniffTefasProfile(fundCode: string): Promise<{
   };
 }
 
+export async function fetchAdminFunds(includeDeleted: boolean = true): Promise<Fund[]> {
+  const res = await fetch(`${API_BASE_URL}/admin/funds?includeDeleted=${includeDeleted}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, 'Admin fon listesi alınamadı.'));
+  }
+  return await res.json();
+}
+
+export async function deleteFund(
+  fundCode: string,
+  mode: 'soft' | 'hard'
+): Promise<DeleteFundResponse> {
+  const cleanCode = fundCode.trim().toUpperCase();
+  const res = await fetch(`${API_BASE_URL}/admin/funds/${cleanCode}?mode=${mode}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, 'Fon silme/arşivleme işlemi başarısız oldu.'));
+  }
+  clearCachedLiveEstimates();
+  return await res.json();
+}
+
+export async function restoreFund(fundCode: string): Promise<RestoreFundResponse> {
+  const cleanCode = fundCode.trim().toUpperCase();
+  const res = await fetch(`${API_BASE_URL}/admin/funds/${cleanCode}/restore`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiErrorMessage(res, 'Fon geri yükleme başarısız oldu.'));
+  }
+  clearCachedLiveEstimates();
+  return await res.json();
+}

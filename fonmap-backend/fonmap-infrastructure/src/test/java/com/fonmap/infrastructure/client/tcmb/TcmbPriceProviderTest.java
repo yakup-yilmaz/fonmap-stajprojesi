@@ -4,6 +4,7 @@ import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.exception.PriceProviderException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -21,6 +22,7 @@ class TcmbPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("TCMB canlı XML bülteninden USD/TRY kuru başarıyla çekilmeli")
     void shouldFetchLiveUsdPriceFromTcmb() {
         MarketPriceDto dto = priceProvider.getPrice("USD");
@@ -36,6 +38,7 @@ class TcmbPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("TCMB farklı sembol formatlarını ('USDTRY', 'USDTRY=X', 'USD/TRY') otomatik normalize etmeli")
     void shouldNormalizeVariousCurrencySymbols() {
         MarketPriceDto dto1 = priceProvider.getPrice("USDTRY");
@@ -52,6 +55,7 @@ class TcmbPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("TCMB üzerinden toplu döviz kurları (USD, EUR, GBP) tek XML indirmesiyle çekilmeli")
     void shouldFetchMultipleCurrenciesFromTcmb() {
         List<String> symbols = List.of("USD", "EUR", "GBP");
@@ -66,6 +70,7 @@ class TcmbPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("TCMB bülteninde olmayan geçersiz sembol sorgulandığında PriceProviderException fırlatılmalı")
     void shouldThrowExceptionWhenSymbolNotFound() {
         assertThrows(PriceProviderException.class, () -> priceProvider.getPrice("INVALID_CURRENCY"));
@@ -92,6 +97,7 @@ class TcmbPriceProviderTest {
     }
 
     @Test
+    @Tag("integration")
     @DisplayName("TCMB toplu çekimde hem döviz (USD) hem de repo faizini aynı anda dönebilmeli")
     void shouldFetchMixedCurrenciesAndRepo() {
         List<String> symbols = List.of("USD", "EUR", "REPO");

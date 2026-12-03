@@ -6,7 +6,6 @@ export default function Footer() {
   return (
     <footer className="w-full border-t border-slate-800/80 bg-slate-950 text-slate-400">
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
-        {/* SPK YASAL UYARI KUTUSU */}
         <div className="mb-10 rounded-2xl border border-amber-500/20 bg-amber-500/5 p-5 text-xs leading-relaxed text-slate-300">
           <div className="flex items-start gap-3">
             <ShieldAlert className="h-5 w-5 shrink-0 text-amber-400 mt-0.5" />
@@ -22,7 +21,6 @@ export default function Footer() {
           </div>
         </div>
 
-        {/* ALT BİLGİ VE LİNKLER */}
         <div className="grid grid-cols-1 gap-8 md:grid-cols-4">
           <div className="space-y-3">
             <div className="flex items-center gap-2">

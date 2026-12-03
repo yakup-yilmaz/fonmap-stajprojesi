@@ -2,7 +2,6 @@ package com.fonmap.application.service.calculation;
 
 import com.fonmap.application.service.calculation.dto.FundEstimateDto;
 import com.fonmap.application.service.drift.WeightDriftService;
-import com.fonmap.application.service.drift.dto.DriftedHoldingDto;
 import com.fonmap.domain.entity.EstimateDetail;
 import com.fonmap.domain.entity.EstimateRun;
 import com.fonmap.domain.entity.Fund;
@@ -11,65 +10,50 @@ import com.fonmap.domain.entity.Holding;
 import com.fonmap.domain.enums.AssetClass;
 import com.fonmap.domain.enums.ConfidenceLevel;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
+import com.fonmap.infrastructure.client.tefas.TefasClient;
+import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
+import com.fonmap.infrastructure.config.PolicyRateProperties;
 import com.fonmap.infrastructure.repository.EstimateDetailRepository;
 import com.fonmap.infrastructure.repository.EstimateRunRepository;
 import com.fonmap.infrastructure.repository.FundRepository;
 import com.fonmap.infrastructure.repository.FundSnapshotRepository;
 import com.fonmap.infrastructure.repository.HoldingRepository;
+import com.fonmap.infrastructure.repository.MarketHolidayRepository;
+import com.fonmap.infrastructure.service.InstrumentClassificationService;
 import com.fonmap.infrastructure.service.PriceService;
-import com.fonmap.infrastructure.client.tefas.TefasClient;
-import com.fonmap.infrastructure.client.tefas.dto.TefasFundDto;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
- * ReturnCalculationService — Seans İçi Canlı Getiri Hesaplama Motoru
- * ====================================================================
- *
- * SİSTEMDEKİ ROLÜ (CALCULATION ENGINE):
- * Fonmap platformunun can damarıdır! Seans saatleri boyunca (10:00 - 18:10)
- * periyodik olarak çalışır ve takip edilen tüm fonlar için dakikalık tahmini
- * net getiriyi üretir.
- *
- * ÇALIŞMA ZİNCİRİ:
- * 1. Fonun en güncel portföy dağılımını (FundSnapshot & Holdings) alır.
- * 2. WeightDriftService'ten hisselerin seans açılışındaki güncel dinamik
- * ağırlıklarını (effectiveWeight) alır.
- * 3. PriceService üzerinden tüm hisselerin o anki canlı piyasa getirilerini
- * (r_i(t)) topluca çeker.
- * 4. VİOP Kısa Pozisyon (Short) ve Ters Repo mantıklarını işleterek her
- * varlığın net katkısını hesaplar.
- * 5. Bireysel katkıları toplayarak fonun Brüt Getirisini bulur.
- * 6. Fon seviyesinde günlük yönetim gider payını (annualFeeRatio / 252) düşerek
- * NET TAHMİNİ GETİRİYE ulaşır.
- * 7. Portföy kapsama oranına (coverageRatio) göre güven seviyesini (HIGH,
- * MEDIUM, LOW) belirler.
- * 8. Sonucu atomik olarak estimate_runs ve estimate_details tablolarına kalıcı
- * olarak kaydeder.
- * 9. Dünkü TEFAS resmi birim fiyatı üzerinden anlık TAHMİNİ BİRİM FİYATI (TL)
- * hesaplar.
- *
- * SPESİFİKASYON FORMÜLÜ (Formül 4.1):
- * -----------------------------------
- * Net Tahmini Getiri = Σ [ w_i(t) * r_i(t) ] + VİOP_Katkı + Repo_Faiz -
- * (annual_fee_ratio / 252)
- * Tahmini Fiyat (TL) = TEFAS_Resmi_Fiyat * (1 + Net_Tahmini_Getiri)
+ * Seans içi canlı fon getiri ve tahmini birim fiyat hesaplama motoru.
+ * Ağırlık kaymasıyla kalibre edilmiş pozisyon ağırlıklarını, canlı piyasa değişimlerini,
+ * takvim günü bazlı repo/gider tahakkukunu ve aykırı değer korumasını uygular.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ReturnCalculationService {
+
+    private static final ZoneId ISTANBUL_ZONE = ZoneId.of("Europe/Istanbul");
+    private static final BigDecimal CALENDAR_DAYS_IN_YEAR = BigDecimal.valueOf(365);
+    private static final BigDecimal MAX_DAILY_DEVIATION = new BigDecimal("0.120000");
+    private static final BigDecimal CLAMPED_DAILY_LIMIT = new BigDecimal("0.100000");
+    private static final BigDecimal HIGH_CONFIDENCE_THRESHOLD = new BigDecimal("0.8500");
+    private static final BigDecimal MEDIUM_CONFIDENCE_THRESHOLD = new BigDecimal("0.7000");
 
     private final FundRepository fundRepository;
     private final FundSnapshotRepository fundSnapshotRepository;
@@ -80,116 +64,113 @@ public class ReturnCalculationService {
     private final WeightDriftService weightDriftService;
     private final TefasClient tefasClient;
 
-    @org.springframework.beans.factory.annotation.Value("${fonmap.macro.policy-rate:0.45}")
-    private BigDecimal configuredPolicyRate = new BigDecimal("0.45");
+    @Autowired(required = false)
+    private InstrumentClassificationService classificationService = new InstrumentClassificationService();
+
+    @Autowired(required = false)
+    private PolicyRateProperties policyRateProperties = new PolicyRateProperties();
+
+    @Autowired(required = false)
+    private TransactionTemplate transactionTemplate;
+
+    @Autowired(required = false)
+    private Clock clock = Clock.system(ISTANBUL_ZONE);
+
+    @Autowired(required = false)
+    private MarketHolidayRepository marketHolidayRepository;
 
     public void setConfiguredPolicyRate(BigDecimal configuredPolicyRate) {
-        this.configuredPolicyRate = configuredPolicyRate;
+        this.policyRateProperties = new PolicyRateProperties(configuredPolicyRate);
+    }
+
+    private InstrumentClassificationService classifier() {
+        return classificationService != null ? classificationService : new InstrumentClassificationService();
+    }
+
+    private BigDecimal effectivePolicyRate() {
+        return policyRateProperties != null
+                ? policyRateProperties.getEffectivePolicyRate()
+                : PolicyRateProperties.DEFAULT_POLICY_RATE;
+    }
+
+    private Clock effectiveClock() {
+        return clock != null ? clock : Clock.system(ISTANBUL_ZONE);
     }
 
     /**
-     * Yıldaki ortalama borsa iş günü sayısı (SPK standart katsayısı).
-     * Yıllık yönetim giderini günlük gidere çevirmek için kullanılır.
+     * Belirtilen fonun en güncel portföy snapshot'ı üzerinden seans içi tahmini getiriyi hesaplar ve kaydeder.
      */
-    private static final BigDecimal ANNUAL_TRADING_DAYS = BigDecimal.valueOf(252);
-
-    /**
-     * Varsayılan gecelik ters repo / Takasbank para piyasası yıllık referans faiz
-     * oranı.
-     */
-    private static final BigDecimal DEFAULT_REPO_ANNUAL_RATE = new BigDecimal("0.45");
-
-    /**
-     * Güven seviyesi eşikleri (Confidence Level Thresholds)
-     */
-    private static final BigDecimal HIGH_CONFIDENCE_THRESHOLD = new BigDecimal("0.8500");
-    private static final BigDecimal MEDIUM_CONFIDENCE_THRESHOLD = new BigDecimal("0.7000");
-
-    /**
-     * Fon koduna göre (Örn: "THF", "TLY", "TTE") anlık tahmini getiriyi hesaplar,
-     * veritabanına kaydeder ve detaylı DTO sonucunu döner.
-     *
-     * @param fundCode Fonun resmi borsa kodu
-     * @return Hesaplanmış ve kaydedilmiş tahmin DTO'su
-     */
-    @Transactional
     public FundEstimateDto calculateAndSave(String fundCode) {
         if (fundCode == null || fundCode.isBlank()) {
             throw new IllegalArgumentException("Fon kodu boş olamaz.");
         }
 
-        String cleanCode = fundCode.trim().toUpperCase();
+        String cleanCode = fundCode.trim().toUpperCase(Locale.ROOT);
 
-        // 1. Fonun sistemde var olduğunu doğrula
         Fund fund = fundRepository.findByCode(cleanCode)
                 .orElseThrow(() -> new IllegalArgumentException("Fon veritabanında bulunamadı: " + cleanCode));
 
-        // 2. Fonun en güncel portföy snapshot'ını çek
         List<FundSnapshot> snapshots = fundSnapshotRepository.findLatestByFundCode(cleanCode, PageRequest.of(0, 1));
         if (snapshots.isEmpty()) {
-            throw new IllegalStateException(
-                    "Fon '" + cleanCode + "' için henüz bir portföy snapshot kaydı bulunmuyor.");
+            throw new IllegalStateException("Fon '" + cleanCode + "' için henüz bir portföy snapshot kaydı bulunmuyor.");
         }
 
-        FundSnapshot latestSnapshot = snapshots.get(0);
-        return calculateAndSave(latestSnapshot);
+        return calculateAndSave(snapshots.get(0));
     }
 
     /**
-     * Belirli bir portföy snapshot'ı üzerinden hesaplamayı çalıştırır ve
-     * veritabanına kaydeder.
-     *
-     * @param snapshot Hesaplanacak portföy snapshot'ı
-     * @return Nihai tahmin DTO'su
+     * Verilen snapshot için brüt getiri, günlük gider payı, kapsama oranı ve güven seviyesini hesaplayıp
+     * {@code EstimateRun} ile {@code EstimateDetail} kayıtlarını veritabanına yazar.
      */
-    @Transactional
     public FundEstimateDto calculateAndSave(FundSnapshot snapshot) {
         if (snapshot == null) {
             throw new IllegalArgumentException("Snapshot boş olamaz.");
         }
 
         Fund fund = snapshot.getFund();
+        if (fund == null || fund.isDeleted()) {
+            throw new IllegalArgumentException("Arşivlenmiş veya geçersiz fon için tahmin hesaplanamaz.");
+        }
         UUID snapshotId = snapshot.getId();
 
-        // 1. AŞAMA: Portföydeki tüm pozisyonları (Holdings) enstrümanlarıyla birlikte
-        // tek sorguda çek
         List<Holding> holdings = holdingRepository.findBySnapshotIdWithInstrument(snapshotId);
         if (holdings.isEmpty()) {
-            log.warn("[ReturnCalculationService] Snapshot {} için hiçbir holding kaydı bulunamadı.", snapshotId);
-            return buildEmptyEstimateDto(fund, snapshot);
+            log.warn("[ReturnCalculationService] Snapshot {} için holding kaydı bulunamadı.", snapshotId);
+            return buildEmptyEstimateDto(fund);
         }
 
-        // 2. AŞAMA: Seans boyunca sabit kalacak dondurulmuş açılış ağırlıklarını al
-        // (O(1) hazır okuma)
-        Map<UUID, BigDecimal> effectiveWeightMap = weightDriftService.getOrCalculateEffectiveWeights(snapshot, holdings,
-                LocalDate.now());
-        log.debug("[CALC_ENGINE] Fon='{}' | {} adet dondurulmuş seans açılış ağırlığı ile canlı getiri hesaplanıyor.",
-                fund.getCode(), effectiveWeightMap.size());
+        LocalDate today = LocalDate.now(effectiveClock());
+        long calendarDays = calculateCalendarDaysSincePreviousTradingDay(today);
+        Map<UUID, BigDecimal> effectiveWeightMap = weightDriftService.getOrCalculateEffectiveWeights(snapshot, holdings, today);
 
-        // 3. AŞAMA: Tüm portföy hisselerinin borsa sembollerini topla ve canlı seans
-        // getirilerini (r_i(t)) topluca çek
-        List<String> tickers = holdings.stream()
-                .filter(h -> h.getInstrument() != null && h.getInstrument().getTicker() != null)
-                .map(h -> h.getInstrument().getTicker())
-                .distinct()
-                .collect(Collectors.toList());
-
-        // VİOP ve türev kontratlarının dayanak hisse kodlarını da sorgu listesine ekle
-        // (Spot Proxy için)
-        Set<String> allTickersToFetch = new HashSet<>(tickers);
+        InstrumentClassificationService cls = classifier();
+        Set<String> allTickersToFetch = new LinkedHashSet<>();
         for (Holding h : holdings) {
-            String t = h.getInstrument() != null ? h.getInstrument().getTicker() : null;
-            String title = h.getInstrument() != null ? h.getInstrument().getTitle() : null;
-            String underlying = extractUnderlyingTicker(t, title);
+            if (h.getInstrument() == null || h.getInstrument().getTicker() == null) {
+                continue;
+            }
+            String ticker = InstrumentClassificationService.normalizeSymbolKey(h.getInstrument().getTicker());
+            AssetClass assetClass = h.getInstrument().getAssetClass();
+            String title = h.getInstrument().getTitle();
+            if (cls.isMoneyMarketOrRepo(ticker, assetClass, title) || cls.isBond(ticker, assetClass, title)) {
+                continue;
+            }
+            allTickersToFetch.add(ticker);
+            String underlying = cls.extractUnderlyingTicker(ticker, title);
             if (underlying != null && !underlying.isBlank()) {
                 allTickersToFetch.add(underlying);
             }
         }
 
-        Map<String, MarketPriceDto> livePriceMap = priceService.getPrices(new ArrayList<>(allTickersToFetch));
+        Map<String, MarketPriceDto> livePriceMap = allTickersToFetch.isEmpty()
+                ? Collections.emptyMap()
+                : priceService.getPrices(new ArrayList<>(allTickersToFetch));
+        if (livePriceMap == null) {
+            livePriceMap = Collections.emptyMap();
+        }
 
-        // 4. AŞAMA: Bireysel katkıları (weightedContribution) hesapla ve topla
-        BigDecimal grossReturnSum = BigDecimal.ZERO;
+        BigDecimal annualPolicyRate = effectivePolicyRate();
+        BigDecimal grossReturnRaw = BigDecimal.ZERO;
         BigDecimal coveredWeightSum = BigDecimal.ZERO;
         BigDecimal totalEffectiveWeightSum = BigDecimal.ZERO;
 
@@ -200,143 +181,99 @@ public class ReturnCalculationService {
             BigDecimal effectiveWeight = effectiveWeightMap.getOrDefault(holding.getId(),
                     holding.getWeightRatio() != null ? holding.getWeightRatio() : BigDecimal.ZERO);
 
-            totalEffectiveWeightSum = totalEffectiveWeightSum.add(effectiveWeight);
+            totalEffectiveWeightSum = totalEffectiveWeightSum.add(effectiveWeight.abs());
 
             String ticker = holding.getInstrument() != null ? holding.getInstrument().getTicker() : "UNKNOWN";
+            String normalizedTicker = ticker != null ? InstrumentClassificationService.normalizeSymbolKey(ticker) : "UNKNOWN";
             String title = holding.getInstrument() != null ? holding.getInstrument().getTitle() : ticker;
-            AssetClass assetClass = holding.getInstrument() != null ? holding.getInstrument().getAssetClass()
-                    : AssetClass.EQUITY;
+            AssetClass assetClass = holding.getInstrument() != null ? holding.getInstrument().getAssetClass() : AssetClass.EQUITY;
             boolean isShort = Boolean.TRUE.equals(holding.getIsShort());
 
-            // Varlığın o anki canlı getirisini belirle
-            MarketPriceDto priceDto = livePriceMap.get(ticker);
-            BigDecimal assetReturn = BigDecimal.ZERO;
-            boolean isCovered = false;
+            MarketPriceDto priceDto = livePriceMap.get(normalizedTicker);
+            BigDecimal assetReturn;
+            boolean isCovered;
 
-            if (priceDto != null && priceDto.getDailyChangeRatio() != null) {
-                // Hisse senedi veya canlı verisi olan varlık
+            if (cls.isMoneyMarketOrRepo(ticker, assetClass, title)) {
+                // Para piyasası / repo getirisi: yıllık politika faizi * takvim günü / 365
+                assetReturn = annualPolicyRate.multiply(BigDecimal.valueOf(calendarDays))
+                        .divide(CALENDAR_DAYS_IN_YEAR, 6, RoundingMode.HALF_UP);
+                isCovered = true;
+            } else if (cls.isBond(ticker, assetClass, title)) {
+                assetReturn = BigDecimal.ZERO;
+                isCovered = false;
+            } else if (priceDto != null && priceDto.getDailyChangeRatio() != null) {
                 assetReturn = priceDto.getDailyChangeRatio();
                 isCovered = true;
-                log.trace("[HOLDING_PRICE] Fon='{}', Ticker='{}', Canlı Getiri=%{}, Ağırlık=%{}",
-                        fund.getCode(), ticker,
-                        assetReturn.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
-                        effectiveWeight.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP));
-            } else if (isRepoOrMoneyMarketOrBond(ticker, assetClass, title)) {
-                // Ters repo / para piyasası (TPP) / nakit teminat / bono / tahvil: Günlük faiz
-                // getirisi = yıllık / 365
-                BigDecimal fallbackRate = (configuredPolicyRate != null) ? configuredPolicyRate
-                        : DEFAULT_REPO_ANNUAL_RATE;
-                BigDecimal annualRate = (priceDto != null && priceDto.getCurrentPrice() != null)
-                        ? priceDto.getCurrentPrice()
-                        : fallbackRate;
-                assetReturn = annualRate.divide(BigDecimal.valueOf(365), 6, RoundingMode.HALF_UP);
-                isCovered = true;
-                log.trace("[HOLDING_PRICE] Fon='{}', Ticker='{}' (REPO/BONO/PARA PIYASASI), Günlük Faiz Getirisi=%{}",
-                        fund.getCode(), ticker,
-                        assetReturn.multiply(BigDecimal.valueOf(100)).setScale(4, RoundingMode.HALF_UP));
-            } else if (isViopOrDerivative(ticker, assetClass, title)) {
-                // VİOP vadeli işlem kontratı: Doğrudan kontrat fiyatı yoksa dayanak
-                // hissenin/endeksin spot getirisini proxy olarak kullan
-                String underlyingTicker = extractUnderlyingTicker(ticker, title);
+            } else if (cls.isViopDerivative(ticker, assetClass, title)) {
+                String underlyingTicker = cls.extractUnderlyingTicker(ticker, title);
                 MarketPriceDto underlyingPrice = underlyingTicker != null ? livePriceMap.get(underlyingTicker) : null;
                 if (underlyingPrice != null && underlyingPrice.getDailyChangeRatio() != null) {
                     assetReturn = underlyingPrice.getDailyChangeRatio();
                     isCovered = true;
-                    log.info(
-                            "[HOLDING_PRICE_PROXY] Fon='{}', VİOP/Türev Kontratı='{}' için dayanak enstrüman '{}' canlı getirisi (%{}) proxy olarak kullanıldı.",
-                            fund.getCode(), ticker, underlyingTicker,
-                            assetReturn.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP));
                 } else {
                     assetReturn = BigDecimal.ZERO;
                     isCovered = false;
-                    log.debug(
-                            "[HOLDING_PRICE_MISSING] Fon='{}', Ticker='{}' (VİOP), Canlı fiyat veya dayanak enstrüman bulunamadı.",
-                            fund.getCode(), ticker);
                 }
             } else {
-                // Özel sektör bonosu veya fiyatı bulunamayan kalem: Nötr varsayım (r=0)
                 assetReturn = BigDecimal.ZERO;
                 isCovered = false;
-                log.debug(
-                        "[HOLDING_PRICE_MISSING] Fon='{}', Ticker='{}', Sınıf={}, Canlı fiyat bulunamadı (r=0 kabul edildi, kapsanmadı).",
-                        fund.getCode(), ticker, assetClass);
             }
 
-            // Kapsanan varlık ağırlığına ekle
             if (isCovered) {
-                coveredWeightSum = coveredWeightSum.add(effectiveWeight);
+                coveredWeightSum = coveredWeightSum.add(effectiveWeight.abs());
             }
 
-            // Short (Kısa Pozisyon) Düzeltmesi: Hisse düşerse short pozisyon kazanır (-1
-            // ile çarp)
             BigDecimal effectiveAssetReturn = isShort ? assetReturn.negate() : assetReturn;
+            BigDecimal rawContribution = effectiveWeight.multiply(effectiveAssetReturn);
+            grossReturnRaw = grossReturnRaw.add(rawContribution);
 
-            // Fona Bireysel Katkı: w_i * r_i
-            BigDecimal weightedContribution = effectiveWeight.multiply(effectiveAssetReturn)
-                    .setScale(6, RoundingMode.HALF_UP);
+            BigDecimal roundedContribution = rawContribution.setScale(6, RoundingMode.HALF_UP);
 
-            grossReturnSum = grossReturnSum.add(weightedContribution);
-
-            // DTO Detayı oluştur (Arayüze gidecek veri)
             detailDtoList.add(FundEstimateDto.EstimateDetailItem.builder()
                     .ticker(ticker)
                     .title(title)
                     .effectiveWeight(effectiveWeight.setScale(4, RoundingMode.HALF_UP))
                     .assetReturn(assetReturn.setScale(6, RoundingMode.HALF_UP))
-                    .weightedContribution(weightedContribution)
+                    .weightedContribution(roundedContribution)
                     .isShort(isShort)
+                    .assetClass(assetClass != null ? assetClass.name() : AssetClass.EQUITY.name())
                     .build());
 
-            // DB Detayı oluştur (estimate_details tablosuna gidecek veri)
-            EstimateDetail detailEntity = EstimateDetail.builder()
+            detailEntityList.add(EstimateDetail.builder()
                     .instrument(holding.getInstrument())
-                    .effectiveWeight(effectiveWeight.setScale(4, RoundingMode.HALF_UP))
+                    .effectiveWeight(effectiveWeight.setScale(6, RoundingMode.HALF_UP))
+                    .isShort(isShort)
                     .assetReturn(assetReturn.setScale(6, RoundingMode.HALF_UP))
-                    .weightedContribution(weightedContribution)
-                    .build();
-
-            detailEntityList.add(detailEntity);
+                    .weightedContribution(roundedContribution)
+                    .build());
         }
 
-        // 5. AŞAMA: Günlük Fon Yönetim Giderini Düş (dailyFee = annualFeeRatio / 252)
+        // Net getiri = Σ(w_i * r_i) - (yıllıkYönetimÜcreti * takvimGünü / 365)
+        BigDecimal grossReturnSum = grossReturnRaw.setScale(6, RoundingMode.HALF_UP);
         BigDecimal annualFee = fund.getAnnualFeeRatio() != null ? fund.getAnnualFeeRatio() : BigDecimal.ZERO;
-        BigDecimal dailyFee = annualFee.divide(ANNUAL_TRADING_DAYS, 6, RoundingMode.HALF_UP);
+        BigDecimal dailyFee = annualFee.multiply(BigDecimal.valueOf(calendarDays))
+                .divide(CALENDAR_DAYS_IN_YEAR, 6, RoundingMode.HALF_UP);
+        BigDecimal netEstimatedReturn = grossReturnRaw.subtract(dailyFee).setScale(6, RoundingMode.HALF_UP);
 
-        // Net Tahmini Getiri = Brüt Getiri - Günlük Gider
-        BigDecimal netEstimatedReturn = grossReturnSum.subtract(dailyFee).setScale(6, RoundingMode.HALF_UP);
-
-        // 5.5 AŞAMA: Finansal Devre Kesici (Outlier Sanity Guard)
-        // Borsa İstanbul hisse senedi piyasasında günlük taban/tavan marjı ±%10'dur.
-        // Standart fonlarda günlük net getirinin ±%12'nin dışına taşması piyasa
-        // şartlarında imkânsızdır.
-        BigDecimal MAX_DAILY_DEVIATION = new BigDecimal("0.120000");
+        // Hatalı veri kaynaklı aşırı sapmaları önlemek için ±%12 eşiği aşılırsa ±%10'a klemplenir.
         boolean isOutlier = netEstimatedReturn.abs().compareTo(MAX_DAILY_DEVIATION) > 0;
         if (isOutlier) {
-            log.warn(
-                    "[FINANCIAL_OUTLIER_DETECTED] 🛑 Fon '{}' için hesaplanan günlük getiri (%{}) BIST makullük sınırlarını (±%12) aştı! "
-                            +
-                            "Finansal devre kesici devreye girdi; değer klemplendi ve güven seviyesi LOW olarak sınırlandırıldı.",
+            log.warn("[FINANCIAL_OUTLIER_DETECTED] Fon '{}' günlük tahmini (%{}) ±%12 sınırını aştı, klemplendi.",
                     fund.getCode(),
                     netEstimatedReturn.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP));
             netEstimatedReturn = netEstimatedReturn.compareTo(BigDecimal.ZERO) > 0
-                    ? new BigDecimal("0.100000")
-                    : new BigDecimal("-0.100000");
+                    ? CLAMPED_DAILY_LIMIT
+                    : CLAMPED_DAILY_LIMIT.negate();
         }
 
-        // 6. AŞAMA: Kapsama Oranı ve Güven Seviyesini Belirle
-        BigDecimal coverageRatio = BigDecimal.ONE;
+        BigDecimal coverageRatio = BigDecimal.ZERO;
         if (totalEffectiveWeightSum.compareTo(BigDecimal.ZERO) > 0) {
             coverageRatio = coveredWeightSum.divide(totalEffectiveWeightSum, 4, RoundingMode.HALF_UP);
         }
 
         ConfidenceLevel confidenceLevel;
         if (Boolean.TRUE.equals(snapshot.getIsSuspicious()) || isOutlier) {
-            // Şüpheli/tutarsız portföy snapshot verisi veya aşırı sapma varsa güven
-            // seviyesi doğrudan LOW'a çekilir
             confidenceLevel = ConfidenceLevel.LOW;
-            log.warn(
-                    "[ReturnCalculationService] Fon '{}' güven seviyesi LOW olarak sınırlandırıldı (isSuspicious={}, isOutlier={}).",
-                    fund.getCode(), snapshot.getIsSuspicious(), isOutlier);
         } else if (coverageRatio.compareTo(HIGH_CONFIDENCE_THRESHOLD) >= 0) {
             confidenceLevel = ConfidenceLevel.HIGH;
         } else if (coverageRatio.compareTo(MEDIUM_CONFIDENCE_THRESHOLD) >= 0) {
@@ -345,9 +282,8 @@ public class ReturnCalculationService {
             confidenceLevel = ConfidenceLevel.LOW;
         }
 
-        LocalDateTime calculationTime = LocalDateTime.now();
+        LocalDateTime calculationTime = LocalDateTime.now(effectiveClock());
 
-        // 7. AŞAMA: Veritabanına Kalıcı Kayıt (estimate_runs ve estimate_details)
         EstimateRun estimateRun = EstimateRun.builder()
                 .fund(fund)
                 .snapshot(snapshot)
@@ -357,38 +293,28 @@ public class ReturnCalculationService {
                 .calculatedAt(calculationTime)
                 .build();
 
-        EstimateRun savedRun = estimateRunRepository.save(estimateRun);
+        EstimateRun savedRun = persistEstimateInTransaction(estimateRun, detailEntityList);
 
-        // Her bir detay satırını kaydedilen ana EstimateRun'a bağla
-        for (EstimateDetail detail : detailEntityList) {
-            detail.setEstimateRun(savedRun);
-        }
-        estimateDetailRepository.saveAll(detailEntityList);
-
-        log.info("[ReturnCalculationService] Fon '{}' için getiri hesaplandı: Net=%{}, Brüt=%{}, Kapsama=%{}, Güven={}",
+        log.info("[ReturnCalculationService] Fon '{}' getiri hesaplandı: Net=%{}, Brüt=%{}, Kapsama=%{}, Güven={}",
                 fund.getCode(),
                 netEstimatedReturn.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
                 grossReturnSum.multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP),
                 coverageRatio.multiply(BigDecimal.valueOf(100)).setScale(1, RoundingMode.HALF_UP),
                 confidenceLevel);
 
-        // 8. AŞAMA: TEFAS Resmi Kapanış Fiyatı ve Anlık Tahmini Birim Fiyatı (TL)
-        // Hesapla
         BigDecimal currentPrice = null;
         BigDecimal estimatedPrice = null;
         try {
             Optional<TefasFundDto> tefasOpt = tefasClient.fetchLatestFundPrice(fund.getCode());
             if (tefasOpt.isPresent() && tefasOpt.get().getUnitPrice() != null) {
                 currentPrice = tefasOpt.get().getUnitPrice();
-                // Formül: Tahmini Fiyat = Mevcut Fiyat * (1 + Net Getiri)
                 estimatedPrice = currentPrice.multiply(BigDecimal.ONE.add(netEstimatedReturn))
                         .setScale(6, RoundingMode.HALF_UP);
             }
         } catch (Exception e) {
-            log.debug("[ReturnCalculationService] TEFAS resmi fiyatı o an sorgulanamadı: {}", e.getMessage());
+            log.debug("[ReturnCalculationService] TEFAS resmi fiyatı sorgulanamadı: {}", e.getMessage());
         }
 
-        // 9. AŞAMA: Frontend ve API'ye sunulacak zengin DTO'yu döndür
         return FundEstimateDto.builder()
                 .estimateRunId(savedRun.getId())
                 .fundCode(fund.getCode())
@@ -396,19 +322,49 @@ public class ReturnCalculationService {
                 .currentPrice(currentPrice)
                 .estimatedPrice(estimatedPrice)
                 .estimatedReturn(netEstimatedReturn)
-                .grossReturn(grossReturnSum.setScale(6, RoundingMode.HALF_UP))
+                .grossReturn(grossReturnSum)
                 .dailyFee(dailyFee)
                 .coverageRatio(coverageRatio)
                 .confidenceLevel(confidenceLevel)
+                .isOutlierClamped(isOutlier)
                 .calculatedAt(calculationTime)
                 .details(detailDtoList)
                 .build();
     }
 
+    private EstimateRun persistEstimateInTransaction(EstimateRun estimateRun, List<EstimateDetail> detailEntityList) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> saveRunAndDetails(estimateRun, detailEntityList));
+        }
+        return saveRunAndDetails(estimateRun, detailEntityList);
+    }
+
+    private EstimateRun saveRunAndDetails(EstimateRun estimateRun, List<EstimateDetail> detailEntityList) {
+        EstimateRun savedRun = estimateRunRepository.save(estimateRun);
+        for (EstimateDetail detail : detailEntityList) {
+            detail.setEstimateRun(savedRun);
+        }
+        estimateDetailRepository.saveAll(detailEntityList);
+        return savedRun;
+    }
+
     /**
-     * Boş veya hatalı snapshot durumunda güvenli sıfır DTO'su oluşturur.
+     * Önceki işlem gününden bugüne geçen takvim günü sayısını (hafta sonu ve resmi tatiller dahil) hesaplar.
      */
-    private FundEstimateDto buildEmptyEstimateDto(Fund fund, FundSnapshot snapshot) {
+    private long calculateCalendarDaysSincePreviousTradingDay(LocalDate today) {
+        LocalDate prev = today.minusDays(1);
+        int guard = 0;
+        while (guard < 15 && (prev.getDayOfWeek() == DayOfWeek.SATURDAY
+                || prev.getDayOfWeek() == DayOfWeek.SUNDAY
+                || (marketHolidayRepository != null
+                        && marketHolidayRepository.existsByHolidayDateAndIsHalfDayFalse(prev)))) {
+            prev = prev.minusDays(1);
+            guard++;
+        }
+        return Math.max(1L, ChronoUnit.DAYS.between(prev, today));
+    }
+
+    private FundEstimateDto buildEmptyEstimateDto(Fund fund) {
         return FundEstimateDto.builder()
                 .fundCode(fund != null ? fund.getCode() : "UNKNOWN")
                 .fundTitle(fund != null ? fund.getTitle() : "Unknown Fund")
@@ -417,73 +373,9 @@ public class ReturnCalculationService {
                 .dailyFee(BigDecimal.ZERO)
                 .coverageRatio(BigDecimal.ZERO)
                 .confidenceLevel(ConfidenceLevel.LOW)
-                .calculatedAt(LocalDateTime.now())
+                .isOutlierClamped(false)
+                .calculatedAt(LocalDateTime.now(effectiveClock()))
                 .details(Collections.emptyList())
                 .build();
-    }
-
-    private boolean isRepoOrMoneyMarketOrBond(String ticker, AssetClass assetClass, String title) {
-        String upperTitle = (title != null) ? title.trim().toUpperCase(Locale.ROOT) : "";
-        if (upperTitle.contains("TEMİNAT") || upperTitle.contains("TEMINAT") || upperTitle.contains("TAKASBANK")
-                || upperTitle.contains("PARA PİYASASI") || upperTitle.contains("TERS REPO")
-                || upperTitle.contains("MEVDUAT")) {
-            return true;
-        }
-        if (assetClass == AssetClass.DEPOSIT || assetClass == AssetClass.BOND) {
-            return true;
-        }
-        if (ticker == null)
-            return false;
-        String s = ticker.trim().toUpperCase(Locale.ROOT);
-        return s.equals("REPO") || s.equals("FAIZ") || s.equals("TRY_REPO") || s.contains("MEVDUAT")
-                || s.equals("TMM") || s.equals("BPP") || s.equals("TPP") || s.contains("TAKASBANK")
-                || s.equals("OVERNIGHT")
-                || s.equals("VIOP") || s.contains("TEMINAT") || s.contains("TEMİNAT")
-                || s.matches("^TR[FTPSKB][A-Z0-9_]+$");
-    }
-
-    private boolean isViopOrDerivative(String ticker, AssetClass assetClass, String title) {
-        if (isRepoOrMoneyMarketOrBond(ticker, assetClass, title)) {
-            return false;
-        }
-        if (assetClass == AssetClass.VIOP) {
-            return true;
-        }
-        if (ticker == null)
-            return false;
-        String s = ticker.trim().toUpperCase(Locale.ROOT);
-        return s.startsWith("F_") || s.equals("AC4") || s.equals("PKV") || s.startsWith("PIS") || s.contains("PARDUS");
-    }
-
-    /**
-     * VİOP vadeli işlem sembolünden veya türev enstrümandan dayanak hisse/endeks
-     * sembolünü çıkarır.
-     * Örnekler:
-     * - "F_THYAO0926" -> "THYAO"
-     * - "F_GARAN1026" -> "GARAN"
-     * - "F_XU0301026" -> "XU030"
-     * - "AC4", "PKV", "PISPARDUS" -> "XU030" (BIST 30 Endeks Proxy)
-     */
-    private String extractUnderlyingTicker(String viopTicker, String title) {
-        if (viopTicker == null) {
-            return null;
-        }
-        String clean = viopTicker.trim().toUpperCase(Locale.ROOT);
-        // 1. Standart BIST VİOP Formatı: F_THYAO1026, F_XU0301026, F_GARAN1126
-        if (clean.startsWith("F_")) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^F_([A-Z0-9]+?)\\d{2,4}$")
-                    .matcher(clean);
-            if (m.find()) {
-                return m.group(1);
-            }
-            return clean.substring(2);
-        }
-        // 2. Özel Kurum/Pardus Türevleri: AC4, PKV, PISPARDUS
-        // Şartname Madde 4.6 uyarınca dayanağı tekil hisse olmayan genel türevler için
-        // BIST 30 Endeksi (XU030) proxy alınır
-        if (clean.equals("AC4") || clean.equals("PKV") || clean.startsWith("PIS") || clean.contains("PARDUS")) {
-            return "XU030";
-        }
-        return null;
     }
 }

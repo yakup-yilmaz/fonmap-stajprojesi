@@ -5,23 +5,28 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fonmap.infrastructure.client.PriceProvider;
 import com.fonmap.infrastructure.client.dto.MarketPriceDto;
 import com.fonmap.infrastructure.client.exception.PriceProviderException;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * 1. Birincil Fiyat Sağlayıcısı: Yahoo Finance API İstemcisi.
- * 
- * BIST hisse senetleri (THYAO.IS), BIST 100 endeksi (XU100.IS),
- * Döviz kurları (USDTRY=X) ve Altın (GC=F) fiyatlarını ücretsiz
- * Yahoo Finance v8 JSON endpoint'inden çeker.
+ * Yahoo Finance v8 Chart API üzerinden BIST hisseleri, döviz kurları, endeks ve emtiaların
+ * anlık fiyat ve önceki kapanış verilerini çeken birincil fiyat sağlayıcısı.
  */
 @Slf4j
 @Component("yahooFinancePriceProvider")
@@ -33,20 +38,42 @@ public class YahooFinancePriceProvider implements PriceProvider {
 
     private final ObjectMapper objectMapper;
     private final RestClient restClient;
+    private final ExecutorService batchExecutor;
 
     @Autowired
     public YahooFinancePriceProvider(ObjectMapper objectMapper) {
-        this.objectMapper = objectMapper;
-        this.restClient = RestClient.builder()
-                .baseUrl(YAHOO_BASE_URL)
-                .defaultHeader(HttpHeaders.USER_AGENT, USER_AGENT)
-                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
-                .build();
+        this(objectMapper, buildDefaultRestClient());
     }
 
     public YahooFinancePriceProvider(ObjectMapper objectMapper, RestClient restClient) {
         this.objectMapper = objectMapper;
         this.restClient = restClient;
+        this.batchExecutor = Executors.newFixedThreadPool(8, r -> {
+            Thread t = new Thread(r, "yahoo-price-worker");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    private static RestClient buildDefaultRestClient() {
+        HttpClient jdkClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(jdkClient);
+        requestFactory.setReadTimeout(Duration.ofSeconds(10));
+
+        return RestClient.builder()
+                .baseUrl(YAHOO_BASE_URL)
+                .requestFactory(requestFactory)
+                .defaultHeader(HttpHeaders.USER_AGENT, USER_AGENT)
+                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        batchExecutor.shutdownNow();
     }
 
     @Override
@@ -78,43 +105,36 @@ public class YahooFinancePriceProvider implements PriceProvider {
                 throw new PriceProviderException(PROVIDER_NAME, symbol, "JSON içinde 'meta' alanı bulunamadı.");
             }
 
-            // Anlık fiyat ve dünkü kapanış değerlerini oku
-            double currentPriceDouble = metaNode.path("regularMarketPrice").asDouble(0.0);
-            double previousCloseDouble = metaNode.path("previousClose").asDouble(0.0);
+            BigDecimal currentPrice = extractDecimal(metaNode.path("regularMarketPrice"));
+            BigDecimal previousClose = extractDecimal(metaNode.path("previousClose"));
 
-            // Eğer previousClose sıfırsa chartPreviousClose alanını dene
-            if (previousCloseDouble <= 0.0) {
-                previousCloseDouble = metaNode.path("chartPreviousClose").asDouble(0.0);
+            if (previousClose == null || previousClose.compareTo(BigDecimal.ZERO) <= 0) {
+                previousClose = extractDecimal(metaNode.path("chartPreviousClose"));
             }
 
-            // Hafta sonu, tatil veya seans dışı / sığ hisse dayanıklılığı (Off-market &
-            // Low-liquidity Resilience):
-            // Seans kapalıyken veya henüz işlem geçmemiş sığ hissede anlık fiyat sıfırsa,
-            // dünkü kapanış fiyatı baz alınır (%0 değişim).
-            if (currentPriceDouble <= 0.0 && previousCloseDouble > 0.0) {
-                log.info(
-                        "[{}] '{}' seans dışı veya ilk işlem gerçekleşmedi: regularMarketPrice sıfır, previousClose ({}) baz alınıyor.",
-                        PROVIDER_NAME, symbol, previousCloseDouble);
-                currentPriceDouble = previousCloseDouble;
-            } else if (previousCloseDouble <= 0.0 && currentPriceDouble > 0.0) {
+            boolean currentValid = currentPrice != null && currentPrice.compareTo(BigDecimal.ZERO) > 0;
+            boolean prevValid = previousClose != null && previousClose.compareTo(BigDecimal.ZERO) > 0;
+
+            if (!currentValid && prevValid) {
+                log.info("[{}] '{}' seans dışı veya ilk işlem yok: previousClose ({}) baz alınıyor.",
+                        PROVIDER_NAME, symbol, previousClose);
+                currentPrice = previousClose;
+                currentValid = true;
+            } else if (!prevValid && currentValid) {
                 log.info("[{}] '{}' önceki kapanış verisi yok, anlık fiyat ({}) baz alınıyor.",
-                        PROVIDER_NAME, symbol, currentPriceDouble);
-                previousCloseDouble = currentPriceDouble;
+                        PROVIDER_NAME, symbol, currentPrice);
+                previousClose = currentPrice;
+                prevValid = true;
             }
 
-            if (currentPriceDouble <= 0.0 || previousCloseDouble <= 0.0) {
+            if (!currentValid || !prevValid) {
                 throw new PriceProviderException(PROVIDER_NAME, symbol,
-                        String.format("Geçersiz fiyat değerleri: anlık=%.4f, dünkü=%.4f", currentPriceDouble,
-                                previousCloseDouble));
+                        String.format("Geçersiz fiyat değerleri: anlık=%s, dünkü=%s", currentPrice, previousClose));
             }
 
-            BigDecimal currentPrice = BigDecimal.valueOf(currentPriceDouble);
-            BigDecimal previousClose = BigDecimal.valueOf(previousCloseDouble);
-
-            MarketPriceDto dto = MarketPriceDto.of(symbol.toUpperCase(), currentPrice, previousClose, PROVIDER_NAME);
-            log.debug("[{}] '{}' başarıyla çekildi: Anlık={}, Dünkü={}, Değişim={}",
+            MarketPriceDto dto = MarketPriceDto.of(symbol.trim().toUpperCase(Locale.ROOT), currentPrice, previousClose, PROVIDER_NAME);
+            log.debug("[{}] '{}' çekildi: Anlık={}, Dünkü={}, Değişim={}",
                     PROVIDER_NAME, symbol, currentPrice, previousClose, dto.getDailyChangeRatio());
-
             return dto;
 
         } catch (PriceProviderException ppe) {
@@ -131,19 +151,37 @@ public class YahooFinancePriceProvider implements PriceProvider {
             return List.of();
         }
 
-        // Java 21 paralel akış (parallelStream) ile eşzamanlı ve hızlı çekim
-        return symbols.parallelStream()
-                .map(symbol -> {
+        List<String> cleanSymbols = symbols.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .toList();
+        if (cleanSymbols.isEmpty()) {
+            return List.of();
+        }
+
+        List<CompletableFuture<MarketPriceDto>> futures = cleanSymbols.stream()
+                .map(symbol -> CompletableFuture.supplyAsync(() -> {
                     try {
                         return getPrice(symbol);
                     } catch (Exception e) {
-                        log.warn("[{}] '{}' çekilemedi, diğerleri devam ediyor: {}", PROVIDER_NAME, symbol,
-                                e.getMessage());
+                        log.warn("[{}] '{}' çekilemedi, diğerleri devam ediyor: {}", PROVIDER_NAME, symbol, e.getMessage());
                         return null;
                     }
-                })
+                }, batchExecutor))
+                .toList();
+
+        List<MarketPriceDto> results = futures.stream()
+                .map(CompletableFuture::join)
                 .filter(Objects::nonNull)
                 .toList();
+
+        if (results.isEmpty()) {
+            throw new PriceProviderException(PROVIDER_NAME, cleanSymbols.get(0),
+                    "Toplu Yahoo fiyat istegi tamamen basarisiz oldu (0/" + cleanSymbols.size() + ").");
+        }
+        return results;
     }
 
     @Override
@@ -151,28 +189,41 @@ public class YahooFinancePriceProvider implements PriceProvider {
         return PROVIDER_NAME;
     }
 
-    /**
-     * Fonmap varlık sembolünü Yahoo Finance formatına dönüştürür.
-     * Örnekler:
-     * - "THYAO" -> "THYAO.IS"
-     * - "USDTRY" -> "USDTRY=X"
-     * - "EURTRY" -> "EURTRY=X"
-     * - "XU100" -> "XU100.IS"
-     * - "ALTIN" veya "GOLD" -> "GC=F"
-     */
+    private BigDecimal extractDecimal(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (node.isNumber()) {
+            return node.decimalValue();
+        }
+        String text = node.asText("").trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(text);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     private String formatYahooTicker(String symbol) {
-        if (symbol == null)
+        if (symbol == null) {
             return "";
-        String upper = symbol.trim().toUpperCase();
+        }
+        String upper = symbol.trim().toUpperCase(Locale.ROOT);
 
         if (upper.endsWith(".IS") || upper.endsWith("=X") || upper.endsWith("=F")) {
             return upper;
         }
 
-        if (upper.equals("USD") || upper.equals("USDTRY") ||
-                upper.equals("EUR") || upper.equals("EURTRY") ||
-                upper.equals("GBP") || upper.equals("GBPTRY")) {
-            String base = upper.endsWith("TRY") ? upper : upper + "TRY";
+        String compact = upper.replace("/", "");
+        if (compact.equals("USD") || compact.equals("USDTRY")
+                || compact.equals("EUR") || compact.equals("EURTRY")
+                || compact.equals("GBP") || compact.equals("GBPTRY")
+                || compact.equals("CHF") || compact.equals("CHFTRY")
+                || compact.equals("JPY") || compact.equals("JPYTRY")) {
+            String base = compact.endsWith("TRY") ? compact : compact + "TRY";
             return base + "=X";
         }
 
@@ -180,7 +231,6 @@ public class YahooFinancePriceProvider implements PriceProvider {
             return "GC=F";
         }
 
-        // Standart BIST hissesi veya BIST endeksi (Örn: THYAO, ASELS, XU100)
         return upper + ".IS";
     }
 }

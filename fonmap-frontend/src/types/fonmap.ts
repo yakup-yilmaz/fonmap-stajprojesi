@@ -1,9 +1,4 @@
-/**
- * FONMAP — TypeScript Tip ve Arayüz Tanımları (Data Contracts)
- * =============================================================
- * Spring Boot 3 backend REST API DTO'ları ile %100 uyumlu,
- * katı tip-güvenliği (Strict Type Safety) sağlayan veri modelleri.
- */
+/** FONMAP backend REST API DTO'ları ile uyumlu TypeScript veri sözleşmeleri. */
 
 export type ConfidenceLevel = 'HIGH' | 'MEDIUM' | 'LOW';
 
@@ -16,10 +11,6 @@ export type AssetClass =
   | 'DEPOSIT'
   | 'FUND';
 
-/**
- * Fon Ana Bilgi Modeli (Entity: Fund & FundCardResponse)
- * Backend /api/v1/funds uç noktasından dönen zenginleştirilmiş fon ve PDF raporu meta verileri.
- */
 export interface Fund {
   id: string;
   code: string;
@@ -31,18 +22,31 @@ export interface Fund {
   latestSnapshotDate?: string;
   latestStockRatio?: number;
   latestTotalNetAssetValue?: number;
-  reportDate?: string;             // KAP Portföy Raporu Dönemi (Örn: 2026-08-31)
-  reportDownloadedAt?: string;     // PDF'in KAP'tan indirilip sisteme işlendiği an
-  reportSource?: string;           // Rapor kaynağı (KAP Otomasyonu URL veya dosya adı)
-  reportSha256?: string;           // Dosyanın 64 karakterli SHA-256 güvenlik parmak izi
-  reportStatus?: string;           // PARSED, DOWNLOADED, FAILED
+  reportDate?: string;
+  reportDownloadedAt?: string;
+  reportSource?: string;
+  reportSha256?: string;
+  reportStatus?: string; // PARSED, DOWNLOADED, FAILED
+  deletedAt?: string | null;
+  deletedBy?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
 
-/**
- * Tahmine Etki Eden Varlık Katkı Dökümü (Entity: EstimateDetail)
- */
+export interface DeleteFundResponse {
+  success: boolean;
+  fundCode: string;
+  mode: 'soft' | 'hard';
+  deletedAt?: string | null;
+  message: string;
+}
+
+export interface RestoreFundResponse {
+  success: boolean;
+  fundCode: string;
+  message: string;
+}
+
 export interface EstimateDetail {
   instrumentTicker: string;
   instrumentTitle: string;
@@ -50,11 +54,9 @@ export interface EstimateDetail {
   effectiveWeight: number; // Örn: 0.1735 (%17.35)
   assetReturn: number; // Örn: 0.0200 (%2.00)
   weightedContribution: number; // Örn: 0.00347 (%0.35)
+  isShort?: boolean;
 }
 
-/**
- * Anlık Tahmini Getiri Kart Modeli (Entity: EstimateRun)
- */
 export interface EstimateResult {
   fundCode: string;
   fundTitle: string;
@@ -63,18 +65,15 @@ export interface EstimateResult {
   coverageRatio: number; // Örn: 0.9850 (%98.50)
   confidenceLevel: ConfidenceLevel;
   calculatedAt: string;
-  snapshotDate?: string;
-  totalNetAssetValue?: number;
-  stockRatio?: number;
-  viopCashRatio?: number;
+  snapshotDate?: string | null;
+  totalNetAssetValue?: number | null;
+  stockRatio?: number | null;
+  viopCashRatio?: number | null;
   currentPrice?: number | null;
   estimatedPrice?: number | null;
   details?: EstimateDetail[];
 }
 
-/**
- * Backtest Günlük Karşılaştırma Satırı
- */
 export interface DailyBacktestRow {
   date: string;
   previousTefasPrice?: number | null;
@@ -92,9 +91,6 @@ export interface DailyBacktestRow {
   transitionRemark?: string;
 }
 
-/**
- * 60 Günlük Ekonometrik Backtest Raporu
- */
 export interface RollingWindowSummary {
   windowLabel: string;
   daysCount: number;
@@ -106,19 +102,19 @@ export interface RollingWindowSummary {
 
 export interface BacktestReport {
   status?: 'SUCCESS' | 'INSUFFICIENT_HISTORY' | 'NO_DATA';
-  message?: string;
+  message?: string | null;
   minDaysRequired?: number;
   availableSnapshotCount?: number;
-  earliestTestableDate?: string;
-  latestTestableDate?: string;
+  earliestTestableDate?: string | null;
+  latestTestableDate?: string | null;
   snapshotTransitionLogs?: string[];
   chainStatus?: 'VALID' | 'MISSING_LATEST_SNAPSHOT' | 'INTERMEDIATE_GAP_DETECTED';
   requiresNewerSnapshot?: boolean;
-  integrityWarningMessage?: string;
-  safeSimulationEndDate?: string;
-  oneWeekSummary?: RollingWindowSummary;
-  oneMonthSummary?: RollingWindowSummary;
-  twoMonthsSummary?: RollingWindowSummary;
+  integrityWarningMessage?: string | null;
+  safeSimulationEndDate?: string | null;
+  oneWeekSummary?: RollingWindowSummary | null;
+  oneMonthSummary?: RollingWindowSummary | null;
+  twoMonthsSummary?: RollingWindowSummary | null;
 
   fundCode: string;
   fundTitle: string;
@@ -138,21 +134,15 @@ export interface BacktestReport {
   dailyComparisons: DailyBacktestRow[];
 }
 
-/**
- * Onay Bekleyen Kirli Hisse Eşleme Modeli (Entity: InstrumentAlias)
- */
 export interface PendingAlias {
   id: number;
   rawName: string;
-  matchedTicker: string;
-  matchedTitle: string;
-  matchConfidence: number;
+  mappedTicker: string | null;
+  mappedTitle: string | null;
+  confidence: number | null;
   createdAt: string;
 }
 
-/**
- * KAP Rapor İçe Aktarma Yanıtı
- */
 export interface UploadReportResponse {
   snapshotId: string;
   fundCode: string;
@@ -162,11 +152,9 @@ export interface UploadReportResponse {
   viopCashRatio: number;
   isSuspicious: boolean;
   message: string;
+  alreadyImported?: boolean;
 }
 
-/**
- * Fon KAP PDF Rapor Geçmişi Öğesi
- */
 export interface FundReportItem {
   snapshotId: string;
   reportId?: string;
@@ -198,9 +186,6 @@ export interface FundReportHistory {
   availableDiskFiles: DiskReportFile[];
 }
 
-/**
- * Admin PDF / KAP Dry-Run Önizleme Modeli
- */
 export interface ParsedHoldingPreview {
   symbol?: string;
   ticker?: string;
@@ -219,7 +204,7 @@ export interface ParsedHoldingPreview {
 export interface PdfPreviewResponse {
   fundCode: string;
   fundTitle?: string;
-  reportDate: string;
+  reportDate: string | null;
   parserUsed?: string;
   detectedParserStrategy?: string;
   totalHoldingsCount?: number;
@@ -246,9 +231,6 @@ export interface PdfPreviewResponse {
   holdings: ParsedHoldingPreview[];
 }
 
-/**
- * Toplu (Batch) Backtest İcra Sonucu Modelleri
- */
 export interface FundBacktestSummary {
   fundCode: string;
   fundTitle: string;
