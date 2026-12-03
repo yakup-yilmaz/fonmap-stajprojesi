@@ -3,6 +3,7 @@
 ![Java 21](https://img.shields.io/badge/Java-21-orange.svg?style=flat-square&logo=openjdk)
 ![Spring Boot 3.3](https://img.shields.io/badge/Spring%20Boot-3.3.4-brightgreen.svg?style=flat-square&logo=springboot)
 ![Next.js 16](https://img.shields.io/badge/Next.js-16.3-black.svg?style=flat-square&logo=nextdotjs)
+![React 19](https://img.shields.io/badge/React-19-61DAFB.svg?style=flat-square&logo=react)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg?style=flat-square&logo=typescript)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-blue.svg?style=flat-square&logo=postgresql)
 ![Redis](https://img.shields.io/badge/Redis-7-red.svg?style=flat-square&logo=redis)
@@ -10,28 +11,27 @@
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind-CSS-38B2AC.svg?style=flat-square&logo=tailwind-css)
 
 > **"Yatırım fonlarında 18 saatlik seans belirsizliğine son verin."**  
-> **FONMAP**; Kamuyu Aydınlatma Platformu'nda (KAP) yayımlanan aylık portföy dağılım raporlarını (PDF) otonom olarak keşfedip **Content Sniffing & Strategy Pattern** ile ayrıştıran, sabah seans öncesi **Ağırlık Kaymasını (Weight Drift)** kalibre edip mühürleyen ve Borsa İstanbul (BIST) seans saatleri boyunca fonların anlık net getirisini ve tahmini pay fiyatını $O(1)$ hızında hesaplayan kurumsal fon analitiği platformudur.
+> **FONMAP**; Kamuyu Aydınlatma Platformu'nda (KAP) yayımlanan aylık portföy dağılım raporlarını (PDF) otonom olarak keşfedip **Content Sniffing & Strategy Pattern** ile ayrıştıran, sabah seans öncesi **Ağırlık Kaymasını (Weight Drift)** kalibre edip mühürleyen ve Borsa İstanbul (BIST) seans saatleri boyunca fonların anlık net getirisini ve tahmini birim pay fiyatını hesaplayan uçtan uca fon analitiği platformudur.
 
-> [!IMPORTANT]
-> **📌 Değerlendirici & Mentör İçin Teslimat Notu (Nihai Konsolide Sürüm):**  
-> Bu teslimat, projenin **nihai ve eksiksiz konsolide sürümüdür**. Daha önce GitHub reposuna atılmış olan tüm ara commitler veya deneme kodları geçersiz olup doğrudan **bu güncel kod tabanı ve bu kök dokümantasyon dikkate alınmalıdır.**  
-> Proje, `docker compose up --build` ile ayağa kaldırıldığında harici PDF veya manuel veri girişi gerekmeksizin **3 örnek vitrin fonu (`TTE`, `KHA`, `ICZ`)** ile anında canlı, dolu ve çalışır halde başlar.
+> [!NOTE]
+> **Sıfır Sentetik Veri & Temiz Başlangıç:**  
+> Sistem `docker compose up --build` ile ayağa kaldırıldığında veritabanı şeması Flyway (`V1`–`V12`) ile otomatik kurulur ve **hiçbir yapay/sahte fon verisi olmadan temiz bir vitrinle** başlar. Yönetim panelinden (`/admin`) istediğiniz fon kodunu (ör. `TTE`, `KHA`, `ICZ`) girdiğinizde künye bilgileri TEFAS'tan otomatik tamamlanır ve son KAP portföy dağılım raporu tek tıkla (veya manuel PDF yükleme ile) canlı sisteme bağlanır.
 
 ---
 
-## 📑 İçindekiler
+## İçindekiler
 1. [Projenin Amacı ve Çözülen Problem](#1-projenin-amacı-ve-çözülen-problem)
-2. [Büyük Resim: Sistem Mimarisi ve Veri Akışı](#2-büyük-resim-sistem-mimarisi-ve-veri-akışı)
+2. [Sistem Mimarisi ve Veri Akışı](#2-sistem-mimarisi-ve-veri-akışı)
 3. [Akıllı KAP PDF Ayrıştırma Motoru & Content Sniffing](#3-akıllı-kap-pdf-ayrıştırma-motoru--content-sniffing)
 4. [Finansal Hesaplama Modeli, Varsayımlar ve Proxy Yaklaşımları](#4-finansal-hesaplama-modeli-varsayımlar-ve-proxy-yaklaşımları)
 5. [Dinamik Ağırlık Kayması (Weight Drift) ve Seans Yaşam Döngüsü](#5-dinamik-ağırlık-kayması-weight-drift-ve-seans-yaşam-döngüsü)
-6. [Sistem Açılış Telafi ve Senkronizasyon Motoru (Startup Catch-up Engine)](#6-sistem-açılış-telafi-ve-senkronizasyon-motoru-startup-catch-up-engine)
+6. [Açılış ve Geri Yükleme Telafi Motoru (Catch-Up Engine)](#6-açılış-ve-geri-yükleme-telafi-motoru-catch-up-engine)
 7. [Çok Katmanlı Fiyat Sağlayıcı Zinciri & Resilience4j Failover](#7-çok-katmanlı-fiyat-sağlayıcı-zinciri--resilience4j-failover)
-8. [Güvenlik Mimarisi & Geliştirme/Demo Profil Notu (`permitAll()`)](#8-güvenlik-mimarisi--geliştirmedemo-profil-notu-permitall)
-9. [Veritabanı Şeması ve Katmanlar Arası DTO Dönüşüm Akışı](#9-veritabanı-şeması-ve-katmanlar-arası-dto-dönüşüm-akışı)
+8. [Güvenlik Mimarisi & Demo Profili Notu](#8-güvenlik-mimarisi--demo-profili-notu)
+9. [Veritabanı Şeması ve Katmanlar Arası DTO Akışı](#9-veritabanı-şeması-ve-katmanlar-arası-dto-akışı)
 10. [Geriye Dönük Doğrulama (Backtest) ve Gece TEFAS Mutabakatı](#10-geriye-dönük-doğrulama-backtest-ve-gece-tefas-mutabakatı)
-11. [Vitrin Fonları Kataloğu (Showcase: TTE, KHA, ICZ) ve Sıfır Sentetik Veri Prensibi](#11-vitrin-fonları-kataloğu-showcase-tte-kha-icz-ve-sıfır-sentetik-veri-prensibi)
-12. [Kurulum, Çalıştırma ve Docker Compose Rehberi](#12-kurulum-çalıştırma-ve-docker-compose-rehberi)
+11. [Önerilen Demo Fonları (TTE, KHA, ICZ)](#11-önerilen-demo-fonları-tte-kha-icz)
+12. [Kurulum, Testler ve CI/CD](#12-kurulum-testler-ve-cicd)
 13. [REST API Uç Noktaları](#13-rest-api-uç-noktaları)
 
 ---
@@ -40,384 +40,315 @@
 
 Türkiye fon piyasasında (TEFAS) yatırım fonlarının resmi birim pay fiyatları **günde yalnızca 1 kez**, borsa kapandıktan sonra gece saat **23:00 civarında** ilan edilir.
 
-* **18 Saatlik Kör Uçuş:** Borsa İstanbul seansı (10:00 – 18:10) boyunca hisse senedi yoğun fonların (HSYF), teknoloji ve serbest fonların piyasa değeri saniye saniye değişmesine rağmen, yatırımcılar ve portföy yöneticileri gün içinde fonlarının ne kazandırdığını veya kaybettiğini göremez.
+* **18 Saatlik Kör Uçuş:** Borsa İstanbul seansı (10:00 – 18:10) boyunca hisse senedi yoğun fonların (HSYF), teknoloji ve serbest fonların piyasa değeri sürekli değişmesine rağmen yatırımcılar gün içinde fonlarının anlık performansını göremez.
 * **FONMAP Çözümü:**
-  1. **Aylık KAP Dağılımını Okur:** Ayda 1 yayımlanan resmi portföy dağılım raporunu (PDF) otonom olarak indirir ve hisse/türev pozisyonlarını kuruşu kuruşuna ayıklar.
-  2. **Ağırlık Kaymasını (Weight Drift) Düzeltir:** Rapor tarihinden bugüne hisselerin farklı prim yapmasıyla değişen gerçek sepet ağırlıklarını her sabah seans öncesi (09:50) günceller ve mühürler.
-  3. **Canlı Seans Fiyatlaması Yapar:** BIST canlı tahtasındaki dakikalık fiyatlarla her 60 saniyede bir fonun net getirisini ve tahmini birim pay fiyatını (`1.6853 ₺ ➔ 1.7097 ₺`) hesaplar.
-  4. **Akşam TEFAS Mutabakatı Yapar:** Gece 23:00'te TEFAS'ın açıkladığı resmi fiyatla modeli karşılaştırır, MAE (Ortalama Mutlak Hata) ve RMSE hata metriklerini hesaplayarak geriye dönük karne üretir.
+  1. **Aylık KAP Dağılımını Okur:** Ayda 1 yayımlanan resmi portföy dağılım raporunu (PDF) KAP'tan indirir veya manuel yüklemeyle alır; hisse, VİOP, repo ve tahvil pozisyonlarını ayrıştırır.
+  2. **Ağırlık Kaymasını (Weight Drift) Düzeltir:** Rapor tarihinden bugüne hisselerin farklı prim yapmasıyla değişen gerçek sepet ağırlıklarını her sabah seans öncesi (09:50) günceller ve `daily_holding_drifts` tablosuna mühürler.
+  3. **Canlı Seans Fiyatlaması Yapar:** BIST canlı fiyatlarıyla her dakika fonun net getirisini ve tahmini birim pay fiyatını hesaplar.
+  4. **Gece TEFAS Mutabakatı & Backtest:** Gece TEFAS resmi kapanışı açıklandığında model tahminiyle kıyaslar; MAE, RMSE ve yönsel doğruluk karnesi üretir.
 
 ---
 
-## 2. Büyük Resim: Sistem Mimarisi ve Veri Akışı
-
-Bir fon sisteme ilk girdiği andan gece mutabakatına kadar veriler modüller ve tablolar arasında şu sırayla akar:
+## 2. Sistem Mimarisi ve Veri Akışı
 
 ```mermaid
 flowchart TD
-    A["Admin Yeni Fon Kodunu Girer: 'TTE'"] --> B[(funds)]
-    B --> C["Scraper KAP'ı Tarar ve PDF İndirir"]
-    C --> D[(fund_reports)]
-    D --> E["PDFBox Content Sniffing ile Tabloyu Ayrıştırır"]
-    E --> F[(fund_snapshots)]
-    F --> G[(holdings)]
+    A["Admin Yeni Fon Ekler (Örn: TTE)"] --> B[("funds")]
+    B --> C["KapClient KAP'ı Tarar ve PDF İndirir"]
+    C --> D[("fund_reports (SHA-256)")]
+    D --> E["PdfParserFactory (Content Sniffing + Fallback)"]
+    E --> F[("fund_snapshots")]
+    F --> G[("holdings")]
     G --> H{"Kanonik Enstrüman Eşleme"}
-    H --> I[(instruments)]
-    H --> J[(instrument_aliases)]
-    K["Price Worker Canlı Fiyat Çeker"] --> L[(price_quotes)]
-    L --> M["Calculation Engine Tahmin Üretir"]
+    H --> I[("instruments")]
+    H --> J[("instrument_aliases")]
+    K["ResilientPriceGateway + PriceService"] --> L[("price_quotes / Redis")]
+    L --> M["ReturnCalculationService"]
     G --> M
-    M --> N[(estimate_runs)]
-    N --> O[(estimate_details)]
-    P["Gece 23:00 TEFAS Fiyatı Açıklanır"] --> Q[(reconciliation_results)]
+    M --> N[("estimate_runs")]
+    N --> O[("estimate_details")]
+    P["Gece 23:00 TEFAS Resmi Fiyatı"] --> Q[("reconciliation_results")]
 ```
 
-### Katmanlı Mimari Sorumlulukları (Clean Architecture)
-* **`fonmap-domain`:** Varlık modelleri (`Fund`, `Holding`, `EstimateRun` vb.), enumlar (`AssetClass`, `ConfidenceLevel`) ve iş anayasası.
-* **`fonmap-infrastructure`:** Dış dünya adaptörleri (Apache PDFBox ayrıştırıcıları, `YahooFinancePriceProvider`, `BigparaPriceProvider`, `TefasClient`, `KapClient`, PostgreSQL JPA repoları ve Redis L2 önbellek).
-* **`fonmap-application`:** Çekirdek finansal iş mantığı (`ReturnCalculationService`, `WeightDriftService`, `BacktestService`, `PdfImportService`, `ReconciliationService`, `StartupCatchupService`).
-* **`fonmap-api`:** REST API uç noktaları, Spring Security JWT filtre zinciri, cron scheduler'lar ve global istisna yakalayıcılar.
-* **`fonmap-frontend`:** Next.js 16 (App Router), TypeScript ve Tailwind CSS ile hazırlanan koyu tema finans terminali arayüzü.
+### Katmanlı Mimari (4 Modüllü Maven Backend + Next.js Frontend)
+* **`fonmap-domain`:** JPA varlıkları (`Fund`, `FundReport`, `FundSnapshot`, `Holding`, `DailyHoldingDrift`, `EstimateRun`, `ReconciliationResult`, `AuditLog` vb.) ve enumlar (`AssetClass`, `ConfidenceLevel`, `ReportStatus`, `UserRole`).
+* **`fonmap-infrastructure`:** Dış dünya adaptörleri (Apache PDFBox ayrıştırıcıları, `BigparaPriceProvider`, `YahooFinancePriceProvider`, `YahooFinanceHistoricalPriceProvider`, `TcmbPriceProvider`, `TefasClient`, `KapClient`, `ResilientPriceGateway`, PostgreSQL JPA repoları, Flyway migration'ları ve Redis L2 önbellek).
+* **`fonmap-application`:** Çekirdek iş mantığı (`ReturnCalculationService`, `WeightDriftService`, `BacktestService`, `BacktestCacheService`, `PdfImportService`, `ReconciliationService`, `StartupCatchupService`, `FundManagementService` ve `AFTER_COMMIT` olay dinleyicileri).
+* **`fonmap-api`:** Domain bazlı ayrıştırılmış REST controller'lar (`FundController`, `EstimateController`, `AuthController`, `AdminFundController`, `AdminReportController`, `AdminBacktestController`, `AdminReconciliationController`, `AdminAliasController`), Spring Security JWT filtre zinciri, zamanlayıcılar ve `GlobalExceptionHandler`.
+* **`fonmap-frontend`:** Next.js 16 (App Router), React 19, TypeScript ve Tailwind CSS ile geliştirilmiş koyu tema finans terminali arayüzü.
 
 ---
 
 ## 3. Akıllı KAP PDF Ayrıştırma Motoru & Content Sniffing
 
-Türkiye'de 60'tan fazla Portföy Yönetim Şirketi (PYŞ) ve 1.500'den fazla fon bulunmaktadır. Kurucuların KAP'a yüklediği raporlar standart tek bir biçimde değildir:
-* **Tera Portföy / SPK Standart:** Yatay (Landscape) tablo, Türkçe sayı formatı (`74.819.592.001,69`).
-* **İş Portföy (`TTE`):** Uluslararası İngilizce sayı formatı (`3,867,888,879.64`), 16-22 haneli Takasbank saklama hesap kodları (`80100511...`).
-* **Atlas Portföy:** Dikey (Portrait) 3 sayfalık rapor yapısı.
-* **Pardus Portföy (`KHA`):** Farklı satır ve sayfa kırılımları.
-* **Ak Portföy (`ICZ`):** 399 sayfalık devasa rapor (İlk 2 sayfa portföy, sonraki 396 sayfa yasal işlem defteri).
-
-### Strateji Deseni ve Content Sniffing (Puan Yarışı)
-Sistemimiz, kurucu adı veya fon koduna bağımlı kalmadan **dosyanın kendi içeriğini koklayarak (Content Sniffing)** en uygun parser'ı dinamik olarak seçer:
+Portföy yönetim şirketlerinin KAP'a yüklediği dağılım raporları tek bir şablonda değildir:
+* **SPK Standart Yatay (`SpkLandscapePdfParser`):** Yatay (Landscape) tablo, Türkçe sayı formatı (`74.819.592.001,69`). 399 sayfalık büyük raporlarda (`ICZ` gibi) yalnızca portföy tablosu sayfaları süzülür.
+* **İş Portföy (`IsPortfoyPdfParser`):** Uluslararası sayı formatı (`3,867,888,879.64`), 16–22 haneli Takasbank saklama kodları (`80100511...`).
+* **Atlas Portföy (`AtlasPdfParser`):** Dikey (Portrait) sayfa düzeni ve kendine özgü sütun sıralaması.
+* **Jenerik Dikey (`GenericVerticalPdfParser`):** Standart dışı dikey tablolar için genel güvenlik ağı.
 
 ```mermaid
 flowchart TD
-    PDF["Gelen Ham PDF Baytları: byte[]"] --> Sniff{"Content Sniffing Motoru"}
-    Sniff -->|"Puanlama: SPK Başlıkları, Landscape Boyutu"| S1[SpkLandscapePdfParser]
-    Sniff -->|"Puanlama: Takasbank ID Kontrolü, İngilizce Format"| S2[IsPortfoyPdfParser]
-    Sniff -->|"Puanlama: Dikey Sayfa, Atlas Başlıkları"| S3[AtlasPdfParser]
-    Sniff -->|"Puanlama: Pardus Düzeni"| S4[PardusPdfParser]
-    Sniff -->|"Puanlama: Güvenlik Ağı"| S5[GenericVerticalPdfParser]
-    
-    S1 --> Race["En Yüksek Sniff Skorunu Alan Strateji Seçilir"]
+    PDF["Ham PDF Baytları (byte[])"] --> Extract["PdfDocumentExtractor (Metin + Sayı Formatı + Geometri)"]
+    Extract --> Sniff{"Content Sniffing Puan Yarışı"}
+    Sniff --> S1["IsPortfoyPdfParser"]
+    Sniff --> S2["SpkLandscapePdfParser"]
+    Sniff --> S3["AtlasPdfParser"]
+    Sniff --> S4["GenericVerticalPdfParser"]
+
+    S1 --> Race["Stratejiler Sniff Skoruna Göre Sıralanır"]
     S2 --> Race
     S3 --> Race
     S4 --> Race
-    S5 --> Race
-    Race --> Exec["Ayrıştırma Çalıştırılır"]
-    Exec --> Sanity{"Sanity Check: Holdings en az 3 ve Ağırlık en az %40"}
-    Sanity -->|Geçti| Success["Veritabanına / Önizlemeye Aktarılır"]
-    Sanity -->|Kaldı| Fallback["Cascade Fallback: Sıradaki Aday Strateji Devreye Girer"]
+    Race --> Exec["Birincil Strateji Çalıştırılır"]
+    Exec --> Quality{"ReportQualityEvaluator & HoldingConsolidator"}
+    Quality -->|Geçti| Success["Veritabanına / Önizlemeye Aktarılır"]
+    Quality -->|Kaldı| Fallback["Fallback: Sıradaki Aday Strateji Denenir"]
 ```
 
-#### Content Sniffing Puanlama Kuralları:
-1. **Sayfa Geometrisi:** Sayfa rotasyonu ve en-boy oranı (`mediaBox`) analiz edilir; yatay sayfalar SPK Landscape'e +30 puan kazandırır.
-2. **Takasbank İmza Taraması:** `IsPortfoyPdfParser`, metin içinde 16-22 haneli Takasbank saklama kodları (`80100511...`) yoksa puanını sıfırlar; böylece özel saklama formatı kullanmayan diğer fonlar otomatik olarak standart `SpkLandscapePdfParser`'a yönlendirilir.
-3. **Cascade Fallback (Kademeli Kurtarma):** İlk seçilen stratejinin çıktısı kalite kontrollerinden geçemezse (toplam ağırlık <%40 veya satır sayısı <3) sistem çökmez; sıradaki aday stratejiyi otomatik devreye sokar.
-4. **Çift Dilli Ondalık Ayrıştırma (`parseAutoDecimal`):** Metin içindeki virgül ve noktaların konumları incelenerek Türkçe format (`1.250,50`) ile Anglo-Sakson format (`1,250.50`) otomatik ayırt edilir.
+* **Konsolidasyon & Netleştirme:** Aynı enstrümana ait parçalı satırlar ile long/short VİOP bacakları [HoldingConsolidator.java](fonmap-backend/fonmap-infrastructure/src/main/java/com/fonmap/infrastructure/parser/util/HoldingConsolidator.java) tarafından işaretli net ağırlıkla birleştirilir.
+* **SHA-256 İdempotency:** İçe aktarma öncesi `(fund_id, pdf_sha256)` kontrol edilir; aynı PDF tekrar parse edilmez, yanlışlıkla başka aktif fona yüklenmeye çalışılırsa `409 Conflict` döner.
 
 ---
 
 ## 4. Finansal Hesaplama Modeli, Varsayımlar ve Proxy Yaklaşımları
 
-Hesaplama motoru (`ReturnCalculationService`), şartnamedeki formüllere tam sadakatle çalışır. Finansal piyasa gerçekleri doğrultusunda uygulanan varsayımlar ve proxy modelleri aşağıda açıkça belirtilmiştir:
-
-### 4.1. Temel Getiri Formülü (Formül 4.1)
+### 4.1. Temel Net Getiri Formülü
 
 $$
-r_{\text{fon}}(t) = \sum_{i=1}^{N} \left( w_i(t) \times r_i(t) \right) - \frac{\text{AnnualFeeRatio}}{252}
+r_{\text{fon}}(t) = \sum_{i=1}^{N} \left( w_i(t) \times r_i(t) \right) - \text{AnnualFeeRatio} \times \frac{\text{calendarDays}}{365}
 $$
 
-* $w_i(t)$: Varlığın sabah 09:50'de mühürlenen dinamik açılış ağırlığı.
-* $r_i(t) = \frac{P_{i,t}}{P_{i,0}} - 1$: Varlığın dünkü borsa kapanışına ($P_{i,0}$) göre anlık borsa getirisi.
-* $\frac{\text{AnnualFeeRatio}}{252}$: SPK onaylı yıllık yönetim giderinin işlem günü (252) bazında sepetten günlük düşümü.
+* $w_i(t)$: Varlığın sabah 09:50'de mühürlenen güncel ağırlığı (`DailyHoldingDrift`).
+* $r_i(t) = \frac{P_{i,t}}{P_{i,0}} - 1$: Varlığın bir önceki borsa kapanışına ($P_{i,0}$) göre anlık getirisi (short pozisyonlarda $-r_i(t)$).
+* Yönetim ücreti ve repo/para piyasası neması takvim günü bazında (`/ 365`) hesaplanır; hafta sonu ve resmi tatil araları eksiksiz yansıtılır.
 
-### 4.2. Varlık Bazlı Fiyatlama Varsayımları ve Proxy Modelleri
-Finansal piyasalarda her varlığın canlı tahta verisi bulunmayabilir. Sistemimizin uyguladığı proxy metodolojisi şeffaf olarak kayıt altına alınmıştır:
+### 4.2. Varlık Bazlı Fiyatlama ve Proxy Modelleri
 
-| Varlık Tipi | Sistemdeki Sınıfı | Fiyatlama Metodolojisi & Proxy Yaklaşımı | Gerekçe / Finansal Dayanak |
-|---|---|---|---|
-| **BIST Pay Senetleri** | `EQUITY` | Canlı BIST tahtasından anlık son fiyat ($P_t$) ve dünkü kapanış ($P_{t-1}$) çekilir. | Tahtası olan varlıklarda doğrudan hisse bazlı getiri $r = \frac{P_t}{P_{t-1}} - 1$ kullanılır. |
-| **VİOP Vadeli Kontratlar** | `VIOP` | **Dayanak Varlık Spot Proxy'si:** Vadeli sözleşmenin anlık derinliği yerine dayanak spot hissenin/endeksin getirisi proxy olarak atanır. | VİOP sözleşmelerinin vadeli fiyatı gün içinde dayanak spot hisse hareketini birebir takip eder. |
-| **VİOP Kısa (Short) Pozisyonlar** | `VIOP` | Dayanak hisse/endeks getirisi **$-1$ ile çarpılarak** modele dahil edilir. | Hisse değer kaybettiğinde fonun portföyü değer kazanır. |
-| **Ters Repo / Takasbank Para Piyasası** | `DEPOSIT` | **TCMB Politika Faizi Nemalandırma Proxy'si:** Tahtası yoktur; TCMB politika faizi referans alınarak günlük faiz neması işletilir: $$r = \frac{\text{Politika Faizi}}{365}$$ | Ters repo ve nakit mevduat gün içi dalgalanma üretmez; günlük faiz tahakkuk ettirilir. |
-| **Özel Sektör Tahvili / Bono** | `BOND` | **Nötr Getiri Proxy'si:** Canlı fiyatı bulunamayan tahviller için getiri $r = 0.0$ kabul edilir. | Kupon ödeme günleri dışındaki gün içi fiyat değişimi fon genel getirisine ihmal edilebilir etki yapar. |
-| **Nakit Teminatlar** | `DEPOSIT` | Repo faiz oranı üzerinden günlük nemalandırılır. | Fonun VİOP için Takasbank'ta tuttuğu nakit teminat nema getirisi üretir. |
+| Varlık Tipi | Sınıf | Fiyatlama Metodolojisi |
+|---|---|---|
+| **BIST Pay Senetleri** | `EQUITY` | Canlı/tarihsel kapanış üzerinden doğrudan $r = \frac{P_t}{P_{t-1}} - 1$. |
+| **VİOP Vadeli Kontratlar** | `VIOP` | Kendi fiyatı yoksa dayanak spot hisse/endeks getirisi proxy olarak kullanılır; `isShort=true` ise işaret ters çevrilir. |
+| **Ters Repo / Takasbank BPP / Nakit Teminat** | `DEPOSIT` | Merkez politika faizi (`fonmap.policy.rate`, varsayılan `%37`) üzerinden $\text{rate} \times \frac{\text{calendarDays}}{365}$ günlük nema işletilir. |
+| **Tahvil / Bono / Sukuk** | `BOND` | Canlı tahta verisi olmadığından nötr ($r = 0$, `covered=false`) kabul edilir. |
 
-### 4.3. Kapsama Oranı ve Güven Seviyesi Eşikleri (Formül 4.6)
+### 4.3. Kapsama Oranı ve Güven Seviyesi
 
 $$
-\text{Kapsama Orani} = \frac{\sum_{i \in \text{Canli Fiyat}} w_i}{\sum_{j \in \text{Tum Portfoy}} w_j} \times 100
+\text{Kapsama Oranı} = \frac{\sum_{i \in \text{Fiyatlanan}} |w_i|}{\sum_{j \in \text{Tüm Portföy}} |w_j|} \times 100
 $$
 
-* **$\ge$ %85** $\rightarrow$ 🟢 **YÜKSEK GÜVEN (HIGH):** Portföyün ezici çoğunluğu anlık tahta verisiyle fiyatlanıyor.
-* **%70 – %85** $\rightarrow$ 🟡 **ORTA GÜVEN (MEDIUM):** Portföyde repo veya tahvil ağırlığı yüksek.
-* **$<$ %70** $\rightarrow$ 🔴 **DÜŞÜK GÜVEN (LOW):** Fiyatlanamayan kalem oranı yüksek; panelde kullanıcıya uyarı gösterilir.
+* **$\ge$ %85** $\rightarrow$ `HIGH` (Yüksek Güven)
+* **%70 – %85** $\rightarrow$ `MEDIUM` (Orta Güven)
+* **$<$ %70** $\rightarrow$ `LOW` (Düşük Güven)
 
-### 4.4. Finansal Devre Kesici (Outlier Sanity Guard)
-Borsa İstanbul Pay Piyasası'nda hisselerin günlük tavan/taban marjı **±%10**'dur. Fon portföyünde kaldıraç harici net getirinin **±%12**'yi aşması finansal olarak imkânsızdır. Sistem, hesaplanan net getiri $|\text{return}| > 0.12$ olduğunda devreye giren bir koruma kalkanı içerir: değer **±%10.00**'a klemplenir ve güven seviyesi zorunlu olarak `LOW` yapılır.
+### 4.4. Finansal Devre Kesici (Outlier Guard)
+Net tahmini getiri $|r| > 0.12$ sınırını aşarsa değer **±%10.00**'a klemplenir ve güven seviyesi zorunlu olarak `LOW` işaretlenir.
 
 ---
 
 ## 5. Dinamik Ağırlık Kayması (Weight Drift) ve Seans Yaşam Döngüsü
 
-KAP raporu ayda bir ($t_0$) yayımlanır. Rapor yayımlandıktan sonra portföy yöneticisi hiçbir işlem yapmasa dahi hisselerin fiyatı farklı oranlarda arttığı için sepet içindeki ağırlıkları kendiliğinden kayar (Weight Drift).
-
-### Matematiksel Model (Formül 4.2)
+KAP raporu ayda bir ($t_0$) yayımlanır. Aradan geçen günlerde hisselerin farklı getiri üretmesiyle portföy ağırlıkları kendiliğinden kayar:
 
 $$
-w_i(t) = \frac{w_i(t_0) \times \frac{P_i(t-1)}{P_i(t_0)}}{\sum_{j=1}^{n} \left[ w_j(t_0) \times \frac{P_j(t-1)}{P_j(t_0)} \right]}
+w_i(t) = \frac{w_i(t_0) \times \frac{P_i(t-1)}{P_i(t_0)}}{\text{NAV Çarpanı}}
 $$
-* $P_i(t-1)$: Hissenin dünkü borsa kapanış fiyatıdır.
-* Paydada toplam daima tam **%100 (1.000000)** olarak normalize edilir.
 
-### Seans Yaşam Döngüsü Zaman Çizelgesi
-```
-   09:50                    10:00 - 18:10                    18:10           23:00 - 02:00
-┌──────────────┐         ┌────────────────────────┐       ┌───────────┐   ┌────────────────────────┐
-│ Sabah Drift  │ ──────> │  Seans İçi Canlı Akış  │ ────> │ Son Değer │──>│ Gece TEFAS Mutabakatı  │
-│  Mühürleme   │         │    O(1) Canlı Hesap    │       │ Mühürleme │   │ (Delta Retry Polling)  │
-└──────────────┘         └────────────────────────┘       └───────────┘   └────────────────────────┘
-  • T-1 fiyatları          • Dakikada 1 periyot             • 18:10 son     • TEFAS fiyatı çekilir.
-  • Ağırlık hesabı         • Sabit açılış ağırlığı            tahmini       • Hata = Tahmin - Gerçek
-  • Redis/DB mühür         • r_i(t) canlı fiyat               kaydedilir.   • MAE / RMSE hesaplanır.
-```
-
-* **09:50 Mühürlü Ağırlık:** Ağırlık kayması gün içinde değişmez; gün içi getirinin referansı dünkü kapanış ($P_{t-1}$) olduğundan, ağırlıklar da seans öncesinde dondurulur (`DailyHoldingDrift`).
-* **$O(1)$ Seans İçi Optimizasyon:** Seans saatleri içinde her dakika geçmiş fiyat serileri sıfırdan taranmaz; mühürlü ağırlıklar üzerinden doğrudan $O(1)$ karmaşıklığında getiri hesaplanır.
+* VİOP kontratlarında 100x kontrat fiyatı ile 1x spot fiyat arasındaki ölçek farkı `[0.30, 3.00]` kalkanıyla tespit edilerek ağırlık çökmesi engellenir.
+* Ağırlıklar her iş günü sabah **09:50**'de `MorningWeightDriftScheduler` tarafından hesaplanıp `daily_holding_drifts` tablosuna mühürlenir; seans içi dakikalık döngü (`10:00–18:11`, yarım gün tatillerde `13:11`) bu dondurulmuş ağırlıkları kullanır.
 
 ---
 
-## 6. Sistem Açılış Telafi ve Senkronizasyon Motoru (Startup Catch-up Engine)
+## 6. Açılış ve Geri Yükleme Telafi Motoru (Catch-Up Engine)
 
-Geliştirme ortamlarında veya sunucu bakım/yeniden başlatma durumlarında sunucu 7/24 kesintisiz çalışmayabilir. Bilgisayar gece kapalı olduğunda **23:00 TEFAS resmi mutabakatı**, sabah kapalı olduğunda ise **09:50 seans öncesi ağırlık kayması kalibrasyonu** kaçabilir.
-
-FONMAP, bu tür kesintiler sonrasında veri bütünlüğünü garanti altına almak için **otonom bir telafi ve senkronizasyon motoruna (`StartupCatchupService` & `StartupCatchupRunner`)** sahiptir.
-
-#### Çalışma Prensibi ve Yaşam Döngüsü:
-Spring Boot uygulaması ayağa kalktığında `@Order(10)` önceliğiyle `StartupCatchupRunner` devreye girer ve `StartupCatchupService.runFullCatchupSequence()` metodunu tetikler:
+Sunucu gece veya sabah kapalı kaldığında kaçırılan zamanlanmış görevler, uygulama ayağa kalktığında `StartupCatchupRunner` (`@Async @EventListener(ApplicationReadyEvent.class)`) tarafından ana iş parçacığını bloklamadan telafi edilir:
 
 ```mermaid
 flowchart TD
-    Start(["Sistem Açılışı: StartupCatchupRunner"]) --> Step1["1. Eksik KAP Raporlarını Tara"]
-    Step1 --> CheckKap{"Son Ay Sonu Raporu Var mı?"}
-    CheckKap -->|Yok| FetchKap["KAP'tan İndir ve Ayrıştır"]
-    CheckKap -->|Var| Step2["2. Çok Günlük TEFAS Mutabakatını Tara"]
-    FetchKap --> Step2
-    
-    Step2 --> CheckGap{"Son 15 Günde Doğrulanmamış Seans Var mı?"}
-    CheckGap -->|Yok / Hafta Sonu| Step3["3. Sabah 09:50 Ağırlık Kaymasını Denetle"]
-    CheckGap -->|Boşluk Tespit Edildi| LoopGap["Kronolojik Telafi: Seansları Reconcile Et"]
-    LoopGap --> Step3
-    
-    Step3 --> CheckDrift{"Bugünün 09:50 Kalibrasyonu Yapıldı mı?"}
-    CheckDrift -->|Evet / Tatil Günü| Done(["Açılış Telafisi Tamamlandı - Sistem Hazır"])
-    CheckDrift -->|Hayır, Kaçırılmış| CalibrateDrift["T-1 Kapanışlarıyla Ağırlıkları Hesapla ve Mühürle"]
-    CalibrateDrift --> Done
+    Start(["ApplicationReadyEvent (@Async)"]) --> S1["1. Eksik KAP Raporları (Son Ay Sonu)"]
+    S1 --> S2["2. Çok Günlük TEFAS Mutabakatı (Son 15 Gün)"]
+    S2 --> S3["3. Fon Bazlı 09:50 Ağırlık Kayması (DB Kontrolü)"]
+    S3 --> S4["4. Bayat Tahminlerin Yenilenmesi (Son Kapanış)"]
+    S4 --> Done(["Sistem Güncel ve Hazır"])
 ```
 
-#### 3 Aşamalı Otonom Telafi Akışı:
-1. **Aylık KAP Portföy Raporu Telafisi (`catchupMissingKapReportsIfMissed`):**
-   * Mesai saatlerindeki (09:00, 11:00, 14:00, 17:00, 19:00) tarama cron'ları kaçırılmışsa, son ay sonu (`lastMonthEnd`) tarihi için veritabanında portföy raporu bulunmayan aktif fonları saptar.
-   * KAP'a bağlanarak yeni yayımlanan PDF'i indirir, Content Sniffing ile ayrıştırır ve sisteme yeni snapshot olarak ekler.
-2. **Çok Günlük TEFAS Gece Mutabakat Telafisi (`catchupMissingReconciliations`):**
-   * Sistem ister 1 gün, ister 14 gün kapalı kalmış olsun; her fonun en son doğrulanmış seans tarihini (`findLatestVerifiedDateByFundId`) tespit eder.
-   * 15 günlük kayan pencere koruması (`MAX_CATCHUP_DAYS = 15`) dahilinde, son resmi kapanış seansına (`targetTradingDate`) kadar olan tüm takvim günlerini tarar.
-   * **Akıllı Takvim Filtresi:** Hafta sonlarını (`SATURDAY`, `SUNDAY`) ve Borsa İstanbul resmi tatillerini (`market_holidays` tablosu) otomatik atlar.
-   * Eksik her iş günü için TEFAS resmi fiyatını çeker, model tahminiyle kıyaslar, MAE/RMSE metriklerini hesaplar ve mutabakatı mühürler.
-3. **Sabah 09:50 Ağırlık Kayması Kalibrasyon Telafisi (`catchupMorningWeightDriftIfMissed`):**
-   * Seans günü sabahı makine 09:50'den sonra açılmışsa, `weightDriftExecutionTracker.isCalibratedForDate(today)` kontrolü yapar.
-   * Kalibrasyon yapılmamışsa ve gün açık bir BIST seansıysa; tüm aktif fonların dünkü ($T-1$) resmi kapanış fiyatları üzerinden Formül 4.2 ile yeni sepet ağırlıklarını derhal hesaplar, `daily_holding_drift` tablosuna kaydeder ve günü mühürler.
-
-#### İdempotency (Tekrarlanabilirlik) ve Sıfır Maliyet Güvencesi:
-* Sistem körü körüne iş yapmaz. Eğer gece mutabakatı veya sabah ağırlık kalibrasyonu zamanında yapılmışsa; dış kaynaklara sıfır istek atarak milisaniyeler içinde `[STATUS=SKIPPED]` basar ve geçer.
-* Bu mekanizma `StartupCatchupServiceTest` birim testleriyle (`testCatchupMissingReconciliations_AlreadyUpToDate_SkipsImmediately`, `testCatchupMissingReconciliations_MultiDayGap_ReconcilesChronologically`, `testCatchupMorningWeightDrift_AlreadyCalibrated_Skips`) %100 test edilmiş ve doğrulanmıştır.
+1. **Eksik KAP Raporu Telafisi:** Bir önceki ay sonu için `PARSED` raporu olmayan aktif fonlar KAP'tan taranır.
+2. **Çok Günlük TEFAS Mutabakat Telafisi:** Son doğrulanmış tarihten itibaren en fazla 15 takvim günü geriye gidilerek hafta sonu ve `market_holidays` tam gün tatilleri atlanır; o gün canlı tahmin kaydedilmemişse tarihsel fiyatlardan geriye dönük kurgulanarak TEFAS resmi getirisiyle mühürlenir.
+3. **Fon Bazlı Sabah Ağırlık Kayması:** Her fon için `daily_holding_drifts` tablosu kontrol edilir; kısmi hata olursa gün mühürlenmez ve eksik fonlar tekrar denenir.
+4. **Bayat Tahmin Yenileme:** Son tahmini bugünden eski olan veya aktif snapshot ile uyuşmayan fonlar son kapanış fiyatlarıyla bir kez yeniden hesaplanır ve önbellekler temizlenir.
+5. **Tekil Geri Yükleme Telafisi:** Arşivden (`soft-delete`) geri yüklenen bir fon için `AFTER_COMMIT @Async` olay dinleyicisi sırasıyla KAP, ağırlık kayması, canlı tahmin ve son 15 günlük TEFAS mutabakatını o fon özelinde tamamlar.
 
 ---
 
 ## 7. Çok Katmanlı Fiyat Sağlayıcı Zinciri & Resilience4j Failover
 
-Canlı fiyat motoru (`PriceService`), sıfır kesinti ve kota optimizasyonu için **Resilience4j** koruma kalkanıyla donatılmıştır:
+Canlı fiyat çekimi `PriceService` ve `ResilientPriceGateway` üzerinden sağlayıcı bazlı devre kesici (`yahoo`, `bigpara`, `tcmb`) ile yürütülür:
 
-```
-[ İstek: THYAO Fiyatı ]
-       │
-       ▼
- 1. AŞAMA: Redis L2 Cache  ──(Var: 0.2 ms)──> [ Yanıt Teslim Edilir ]
-       │ (Yok)
-       ▼
- 2. AŞAMA: Yahoo Finance v8 API (Birincil Kaynak)
-       │ (Kesinti / Rate Limit / HTTP 429)
-       ▼
- 3. AŞAMA: Bigpara Scraper (@CircuitBreaker & @Retry Otomatik Failover)
-       │ (Genel İnternet Kesintisi)
-       ▼
- 4. AŞAMA: PostgreSQL Son Kapanış Fiyatı (Son Kale / Graceful Degradation)
-```
-
-* `@Retry(name = "priceProvider")`: Anlık dalgalanmalarda 500 ms arayla 3 kez otomatik dener.
-* `@CircuitBreaker(name = "priceProvider")`: Yahoo Finance hata oranı %50'yi aşarsa devreyi açar; trafiği gecikmesiz olarak anında yedek sağlayıcı Bigpara'ya aktarır.
+1. **Redis L2 Önbellek** (`PriceCacheService`) — anlık hit.
+2. **Birincil / Yedek Sağlayıcılar (Bigpara ↔ Yahoo Finance, Döviz/Faiz için TCMB):** Her sağlayıcının kendi `@CircuitBreaker` ve `@Retry` konfigürasyonu vardır (`CallNotPermittedException` retry'dan hariçtir, böylece açık devrede boşa tekrar denenmez).
+3. **PostgreSQL Son Kapanış (`DB_FALLBACK`):** Tüm harici kaynaklar erişilemez olduğunda kontrollü düşüş sağlar (piyasa açıklık canary kontrolünde hariç tutulur).
+4. **Bounded L1 + Redis L2 Önbellekler:** Backtest (`BacktestCacheService`), tarihsel fiyatlar (`YahooFinanceHistoricalPriceProvider`) ve TEFAS (`TefasClient`) bounded LRU + TTL ile bellek sızıntısına karşı korunur; Redis temizliğinde `KEYS` yerine `SCAN` kullanılır.
 
 ---
 
-## 8. Güvenlik Mimarisi & Geliştirme/Demo Profil Notu (`permitAll()`)
+## 8. Güvenlik Mimarisi & Demo Profili Notu
 
-> [!IMPORTANT]
-> **Mentör ve Denetçiler İçin Güvenlik & Konfigürasyon Notu:**
-> 
-> Projede **Spring Security 6**, **JJWT** tabanlı token üretim/doğrulama motoru (`JwtService`, `AuthService`, `JwtAuthenticationFilter`) ve BCrypt parola hashleme mekanizmaları **eksiksiz olarak kodlanmıştır**.
-> 
-> Ancak yerel geliştirme, mentör demosu, UAT testleri ve harici değerlendiricilerin giriş şifresi engeline takılmadan tüm yönetim paneli işlevlerini (KAP PDF yükleme, tekil/toplu backtest çalıştırma, alias onaylama) doğrudan deneyimleyebilmesi amacıyla:
-> * `SecurityConfig.java` içinde `/api/v1/admin/**` rotası **bilinçli olarak `permitAll()`** şeklinde bırakılmıştır.
-> * Üretim (Production) ortamına geçişte tek yapılması gereken, bu kuralı `.hasRole("ADMIN")` olarak değiştirmek ve frontend tarafındaki login akışını devreye almaktır.
+* **JWT & BCrypt Altyapısı:** `SecurityConfig`, `JwtService` (single-parse JWT, fail-closed rol kontrolü) ve `AuthService` (kullanıcı bulunmasa dahi sabit süreli dummy BCrypt ile timing-attack koruması) eksiksiz uygulanmış ve test edilmiştir.
+* **SSRF & Yükleme Koruması:** URL'den KAP PDF indirmede yalnızca `https://kap.org.tr` / `https://www.kap.org.tr` adreslerine izin verilir; `Redirect.NEVER` ile her 3xx yönlendirme adımı yeniden doğrulanır, 25 MB akış sınırı ve `%PDF-` magic-byte kontrolü uygulanır.
+* **Demo Erişilebilirliği (`permitAll()`):** Yerel inceleme ve demo sırasında giriş engeline takılmadan tüm yönetim paneli işlevlerinin test edilebilmesi için `/api/v1/admin/**` uçları şimdilik `permitAll()` bırakılmıştır; üretim ortamında `SecurityConfig` içinde `.hasRole("ADMIN")` ile kilitlenebilir.
 
 ---
 
-## 9. Veritabanı Şeması ve Katmanlar Arası DTO Dönüşüm Akışı
+## 9. Veritabanı Şeması ve Katmanlar Arası DTO Akışı
 
-Dış dünyadan gelen ham verilerin DTO'lar aracılığıyla işlenip kalıcı Entity'lere dönüşüm zinciri:
+Veritabanı şeması **Flyway (`V1`–`V12`)** ile yönetilir. Fon silme işlemleri iki kademelidir: **Soft Delete** (`deleted_at`, `deleted_by` ile arşivleme) ve **Hard Delete** (tüm ilişkili kayıtların kalıcı silinmesi); her aksiyon PostgreSQL `JSONB` `audit_logs` tablosuna işlenir.
 
 ```mermaid
 flowchart TD
     subgraph DIS_DUNYA["Dış Dünya Kaynakları"]
         A1["KAP Portföy Raporu PDF"]
-        A2["Yahoo / Bigpara / TCMB API"]
+        A2["Bigpara / Yahoo / TCMB API"]
         A3["TEFAS Resmi REST API"]
     end
 
-    subgraph DTO_KATMANI["DTO Taşıma Paketleri (RAM)"]
-        B1["KapPdfDto (Dosya + SHA-256)"]
-        B2["ParsedPortfolioReportDto (Header + Holdings)"]
-        B3["MarketPriceDto (Pt, Pt-1, 6 Basamak)"]
-        B4["EstimateResultDto (Canlı Tahmin)"]
-        B5["EstimateDetailDto (Hisse Katkısı)"]
-        B6["TefasFundDto (Resmi Kapanış)"]
-        B7["ReconciliationDto (Mutabakat)"]
+    subgraph DTO_KATMANI["DTO Taşıma Katmanı"]
+        B1["KapPdfDto (Bayt + SHA-256)"]
+        B2["ParsedPortfolioReportDto"]
+        B3["MarketPriceDto"]
+        B4["FundEstimateDto"]
+        B5["TefasFundDto"]
+        B6["ReconciliationDto"]
     end
 
-    subgraph ENTITY_KATMANI["Veritabanı Entity'leri (PostgreSQL)"]
-        C1[(fund_reports)]
-        C2[(fund_snapshots)]
-        C3[(holdings)]
-        C4[(price_quotes)]
-        C5[(estimate_runs)]
-        C6[(estimate_details)]
-        C7[(reconciliation_results)]
+    subgraph ENTITY_KATMANI["PostgreSQL Entity Katmanı"]
+        C1[("fund_reports")]
+        C2[("fund_snapshots")]
+        C3[("holdings / daily_holding_drifts")]
+        C4[("price_quotes")]
+        C5[("estimate_runs / estimate_details")]
+        C6[("reconciliation_results")]
+        C7[("audit_logs (JSONB)")]
     end
 
     A1 -->|KapClient| B1
-    B1 -->|PdfParserStrategy| B2
-    B1 -->|"Hash ve URL Kaydı"| C1
+    B1 -->|PdfParserFactory| B2
+    B1 --> C1
     B2 -->|PdfImportService| C2
-    B2 -->|"Alias Matching"| C3
-    
+    B2 --> C3
     A2 -->|PriceService| B3
-    B3 -->|Dual-Write| C4
-    
-    C3 -->|"ReturnEngine"| B4
-    C4 -->|"ReturnEngine"| B4
-    B4 -->|Hisse Kırılımı| B5
-    B4 -->|Tahmin Kaydı| C5
-    B5 -->|"Katkı Detayı"| C6
-    
-    A3 -->|TefasClient| B6
-    B6 -->|ReconciliationService| B7
-    C5 -->|ReconciliationService| B7
-    B7 -->|Gün Sonu Karşılaştırma| C7
+    B3 --> C4
+    C3 -->|ReturnCalculationService| B4
+    C4 --> B4
+    B4 --> C5
+    A3 -->|TefasClient| B5
+    B5 -->|ReconciliationService| B6
+    C5 --> B6
+    B6 --> C6
 ```
 
 ---
 
 ## 10. Geriye Dönük Doğrulama (Backtest) ve Gece TEFAS Mutabakatı
 
-### Point-in-Time Kuralı ve Lookahead Bias Kalkanı
-Backtest simülasyonu ($t$ günü için) çalışırken sisteme gelecekteki verinin sızmasını engellemek için katı **Point-in-Time** kuralı işletilir:
-
-$$
-\text{SnapshotTarihi} < t
-$$
-
-Örneğin, 30 Eylül seansında 31 Ağustos portföyü yürürlüktedir. 1 Ekim sabahı 30 Eylül raporu devreye girdiğinde biriken ağırlık kayması sıfırlanır (`Rebalancing Event`) ve yeni resmi portföy ağırlıklarına geçilir.
-
-### Ekonometrik Hata Metrikleri
-Her fon için son 60 iş gününün simülasyon sonuçları TEFAS ile kıyaslanır:
-* $\text{Hata} = \text{Tahmin} - \text{Gercek}$
-* $\text{MAE} = \frac{1}{N} \sum |\text{Hata}|$ (Ortalama Mutlak Hata)
-* $\text{RMSE} = \sqrt{\frac{1}{N} \sum \text{Hata}^2}$ (Kök Ortalama Kare Hata)
-* **Yönsel Doğruluk:** Fonun artış veya azalış yönünün doğru tahmin edilme oranı ($\text{sign}(\text{tahmin}) = \text{sign}(\text{gercek})$).
+* **Point-in-Time Kuralı (Look-Ahead Bias Engeli):** Her test günü $t$ için yalnızca $\text{SnapshotTarihi} < t$ şartını sağlayan en güncel rapor kullanılır.
+* **Zincir Bütünlüğü Kalkanı:** Ardışık snapshot'lar arasında 35 günden büyük boşluk varsa `INTERMEDIATE_GAP_DETECTED` uyarısı üretilir; en son rapor 35 günden eskiyse simülasyon güvenli sınır olan `latestSnapshotDate + 1 ay` tarihine kırpılır.
+* **Dinamik Tolerans Matrisi & Metrikler:** Fon kategorisine göre (Para Piyasası `%0.05`, Borçlanma `%0.20`, Dengeli `%0.35`, Hisse `%0.50`, Teknoloji/Yüksek Beta `%1.25`) günlük `KUSURSUZ / TOLERANS_İÇİ / ANOMALİ` sınıflandırması, MAE, RMSE, yönsel doğruluk ve `5 / 22 / 44` iş günlük kayan pencere özetleri hesaplanır.
 
 ---
 
-## 11. Vitrin Fonları Kataloğu (Showcase: TTE, KHA, ICZ) ve Sıfır Sentetik Veri Prensibi
+## 11. Önerilen Demo Fonları (`TTE`, `KHA`, `ICZ`)
 
-> [!IMPORTANT]
-> **Sıfır Sentetik / Uydurma Veri Prensibi (Zero-Mock Assurance):**  
-> FONMAP platformunda **hiçbir yapay, rastgele veya sentetik rakam gösterilmez.** Sistemde sunulan tüm portföy payları, birim fiyatlar ve tarihsel simülasyon karneleri; doğrudan Kamuyu Aydınlatma Platformu'ndan (KAP) indirilip ayrıştırılan resmi PDF portföy dağılım raporlarına ve TEFAS resmi birim pay fiyatlarına dayanır.
+Sistem temiz ve boş vitrinle açıldıktan sonra `/admin` → **Yeni Fon Ekle** üzerinden farklı PDF formatlarını ve finansal karakterleri görmek için aşağıdaki fonları ekleyebilirsiniz:
 
-Platformumuzun showroom vitrininde farklı portföy yönetim şirketlerini ve ayrıştırma şablonlarını temsil eden **3 seçkin fon** bulunmaktadır:
-
-| Fon Kodu | Fon Unvanı | Portföy Yönetim Şirketi | Ayrıştırma Şablonu / Karakteristiği | Rapor Tarihi / Portföy Büyüklüğü |
-|---|---|---|---|---|
-| **`TTE`** | **İş Portföy BIST Teknoloji Ağırlıklı Sınırlandırılmış Endeksi Hisse Senedi Fonu** | İş Portföy Yönetimi A.Ş. | **İngilizce Sayı Formatı (`3,867,888.64`) & Takasbank Saklama Kodları:** Uluslararası formatta düzenlenmiş, 16-22 haneli Takasbank ID'leri içeren teknoloji hissesi yoğun fon. | 30.09.2026<br>~2.20 Milyar ₺ |
-| **`KHA`** | **Pardus Portföy Hisse Senedi Fonu (Hisse Senedi Yoğun Fon)** | Pardus Portföy Yönetimi A.Ş. | **Pardus Özel Düzeni:** Sayfa kırılımları ve tablolama yapısı SPK standart şablonundan ayrışan, yerli hisse senedi yoğun fon. | 31.08.2026<br>~8.51 Milyar ₺ |
-| **`ICZ`** | **Ak Portföy Teknoloji Şirketleri Hisse Senedi Fonu** | Ak Portföy Yönetimi A.Ş. | **399 Sayfalık SPK Standart Yatay Şablonu:** İlk 2 sayfası portföy dökümü, sonraki 396 sayfası yasal işlem defteri olan devasa rapor yapısı (Content Sniffing ile ilk 2 sayfa süzülür). | 30.09.2026<br>~845 Milyon ₺ |
-
-* **Otomatik Veritabanı Tohumlama (Flyway V9):** Sistem `docker compose up` ile sıfırdan ayağa kaldırıldığında, Flyway migration'ı (`V9__seed_showcase_funds.sql`) bu 3 fonun gerçek KAP portföy varlıklarını ve başlangıç seans tahminlerini veritabanına otomatik olarak işler.
-* **Canlı Backtest Entegrasyonu:** Her 3 fon için `/funds/{code}` detay sayfasında sunulan MAE, RMSE ve yönsel başarı grafikleri, TEFAS'ın son 60 günlük gerçek tarihsel serisi üzerinden anlık olarak hesaplanır.
+| Fon Kodu | Kurucu Şirket | Öne Çıkan Özellik |
+|---|---|---|
+| **`TTE`** | İş Portföy Yönetimi A.Ş. | İngilizce sayı formatı + Takasbank saklama kodlu `IsPortfoyPdfParser` ve yüksek beta teknoloji sepeti |
+| **`KHA`** | Pardus Portföy Yönetimi A.Ş. | Standart SPK yatay formatlı yoğun BIST hisse senedi fonu |
+| **`ICZ`** | Ak Portföy Yönetimi A.Ş. | Yüzlerce sayfalık KAP PDF'inden yalnızca portföy tablosu sayfalarını hızla süzen ayrıştırma |
 
 ---
 
-## 12. Kurulum, Çalıştırma ve Docker Compose Rehberi
+## 12. Kurulum, Testler ve CI/CD
 
 ### Gereksinimler
 * Docker & Docker Compose
-* *(Opsiyonel — Yerel çalıştırma için)*: JDK 21, Maven 3.9+, Node.js 20+
+* *(Yerel geliştirme için)*: JDK 21, Maven 3.9+, Node.js 20+
 
-### 🚀 Tek Komutla Ayağa Kaldırma (Önerilen)
-Projenin kök dizininde aşağıdaki komutu çalıştırarak veritabanı, Redis, backend ve frontend servislerini sıfırdan konteynerize edebilirsiniz:
-
+### Tek Komutla Çalıştırma
 ```bash
 docker compose up --build
 ```
 
-Servisler ayağa kalktığında:
+Opsiyonel Prometheus + Grafana izleme yığını ile:
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up --build
+```
+
+Servis adresleri:
 * **Frontend Web Portalı:** `http://localhost:3000`
 * **Admin Yönetim Masası:** `http://localhost:3000/admin`
 * **Backend REST API:** `http://localhost:8080`
-* **Swagger OpenAPI Dokümantasyonu:** `http://localhost:8080/swagger-ui.html`
+* **Swagger OpenAPI:** `http://localhost:8080/swagger-ui/index.html`
 * **Prometheus Metrikleri:** `http://localhost:8080/actuator/prometheus`
 
-### 🧪 Otomatik Testlerin Çalıştırılması
-Backend test paketi (87 birim ve entegrasyon testi):
+### Testler ve CI/CD
+Proje toplam **174** JUnit 5 testine sahiptir; dış ağ/Redis bağımlı testler `@Tag("integration")` ile ayrılmıştır:
 
 ```bash
+# Çevrimdışı deterministik birim testleri (CI varsayılanı — 132 test)
 cd fonmap-backend
-mvn clean test
+mvn clean test -Dgroups="!integration"
+
+# Tüm test paketi (entegrasyon dahil — 174 test)
+mvn test
 ```
+
+Frontend doğrulaması:
+```bash
+cd fonmap-frontend
+npm ci
+npx tsc --noEmit
+npm run lint
+npm run build
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) her push ve PR'da **`backend-ci`** (Java 21 + offline unit tests) ve **`frontend-ci`** (Node 20 + `tsc` + `eslint` + `next build`) işlerini paralel çalıştırır.
 
 ---
 
 ## 13. REST API Uç Noktaları
 
-| Yöntem | Uç Nokta | Açıklama | Yetki / Durum |
-|---|---|---|---|
-| `GET` | `/api/v1/funds` | Takip edilen aktif fonların kataloğunu listeler. | Herkese Açık |
-| `GET` | `/api/v1/funds/{code}` | Fonun detay künyesini ve gider oranını döner. | Herkese Açık |
-| `GET` | `/api/v1/funds/{code}/estimate` | Fonun seans içi en son hesaplanmış getiri ve hisse katkılarını döner. | Herkese Açık |
-| `GET` | `/api/v1/estimates/latest` | Tüm fonların anlık getiri özetini döner (`force=true` ile canlı tetikleme). | Herkese Açık |
-| `GET` | `/api/v1/funds/{code}/backtest` | Fonun son 60 günlük tarihsel simülasyon ve kümülatif getiri eğrisini döner. | Herkese Açık |
-| `POST` | `/api/v1/admin/funds/{code}/preview-pdf` | Yüklenen PDF'i DB'ye yazmadan (Dry-Run) anında ayrıştırıp tablo önizlemesi sunar. | Demo (`permitAll`) |
-| `POST` | `/api/v1/admin/funds/{code}/preview-kap` | KAP'taki güncel raporu otomatik keşfedip Dry-Run önizlemesi sunar. | Demo (`permitAll`) |
-| `POST` | `/api/v1/admin/funds/{code}/upload-report` | PDF dosyasını kalıcı olarak sisteme yükler ve snapshot oluşturur. | Demo (`permitAll`) |
-| `POST` | `/api/v1/admin/backtest/{code}/run` | Fon için dinamik tarih aralıklı backtest çalıştırır. | Demo (`permitAll`) |
-| `POST` | `/api/v1/admin/backtest/run-all` | Sistemdeki tüm fonlar için toplu backtest koşturur ve Redis'i ısıtır. | Demo (`permitAll`) |
-| `GET` | `/api/v1/admin/aliases` | Eşleşme bekleyen serbest metinli şirket unvanlarını listeler. | Demo (`permitAll`) |
-| `POST` | `/api/v1/admin/aliases/{id}/approve` | Bir enstrüman eşleşmesini onaylar ve öğrenen sözlüğe işler. | Demo (`permitAll`) |
+| Yöntem | Uç Nokta | Açıklama |
+|---|---|---|
+| `GET` | `/api/v1/funds` | Aktif fonların özet kart listesini döner. |
+| `GET` | `/api/v1/funds/{code}` | Fonun detay künyesini ve son rapor bilgisini döner. |
+| `GET` | `/api/v1/funds/{code}/backtest` | Fonun ekonometrik backtest raporunu döner. |
+| `GET` | `/api/v1/estimates/latest` | Tüm aktif fonların güncel tahmin özetini döner (`force=true` ile anlık yenileme). |
+| `GET` | `/api/v1/estimates/{fundCode}` | Fonun detaylı tahmini, lider/baskılayan hisseleri ve tüm varlık katkılarını döner. |
+| `GET` | `/api/v1/estimates/{fundCode}/history` | Fonun gün içi tahmin zaman serisini döner. |
+| `POST` | `/api/v1/auth/login` | Admin kullanıcı girişi ve JWT token üretimi. |
+| `GET` | `/api/v1/auth/me` | Geçerli JWT kullanıcısının profilini döner. |
+| `GET` | `/api/v1/admin/funds` | Aktif (ve `includeDeleted=true` ile arşivlenmiş) fonları listeler. |
+| `GET` | `/api/v1/admin/funds/lookup/{code}` | TEFAS'tan fon künyesi ve kurucu bilgisini sorgular. |
+| `POST` | `/api/v1/admin/funds` | Yeni fon ekler ve `autoDiscover=true` ise KAP'tan son raporu indirir. |
+| `PUT` | `/api/v1/admin/funds/{code}` | Fon künye ve yönetim ücreti bilgilerini günceller. |
+| `DELETE` | `/api/v1/admin/funds/{code}?mode=soft\|hard` | Fonu arşivler (`soft`) veya tüm verisiyle kalıcı siler (`hard`). |
+| `POST` | `/api/v1/admin/funds/{code}/restore` | Arşivlenmiş fonu geri yükler ve arka plan telafisini başlatır. |
+| `POST` | `/api/v1/admin/funds/{code}/preview-pdf` | Yüklenen PDF'i DB'ye yazmadan (Dry-Run) ayrıştırıp önizler. |
+| `POST` | `/api/v1/admin/funds/{code}/preview-kap` | KAP'taki son raporu indirip Dry-Run önizlemesi sunar. |
+| `POST` | `/api/v1/admin/funds/{code}/discover-report` | KAP'tan en güncel raporu keşfedip içe aktarır. |
+| `POST` | `/api/v1/admin/funds/{code}/upload-report` | Manuel PDF yükleyerek yeni portföy snapshot'ı oluşturur. |
+| `POST` | `/api/v1/admin/funds/{code}/fetch-report-url` | SSRF korumalı KAP URL'sinden PDF indirip işler. |
+| `GET` | `/api/v1/admin/funds/{code}/reports` | Fonun aktif ve geçmiş rapor arşivini listeler. |
+| `DELETE` | `/api/v1/admin/funds/{code}/reports/{reportId}` | Hatalı raporu ve ilişkili snapshot kayıtlarını siler. |
+| `POST` | `/api/v1/admin/backtest/{fundCode}/run` | Parametreli tekil backtest çalıştırır (`force=true` ile önbelleksiz). |
+| `POST` | `/api/v1/admin/backtest/run-all` | Tüm aktif fonlar için toplu backtest çalıştırır. |
+| `POST` | `/api/v1/admin/reconcile/{targetDate}` | Belirli bir işlem günü için manuel TEFAS mutabakatı tetikler. |
+| `GET` | `/api/v1/admin/aliases` | Onay bekleyen enstrüman takma adlarını listeler. |
+| `POST` | `/api/v1/admin/aliases/{id}/approve` | Enstrüman eşleşmesini onaylayıp sözlüğe işler. |
 
 ---
 
-## ⚖️ Yasal Uyarı
-Bu platform tarafından üretilen tüm getiri ve birim pay fiyatları **bilgilendirme amaçlı tahmindir; yatırım tavsiyesi veya resmi fon fiyatı değildir.** Fonların resmi birim katılma payı değerleri her iş günü akşamı müteakip olarak TEFAS ve kurucu portföy yönetim şirketleri tarafından ilan edilir.
+## Yasal Uyarı
+Bu platform tarafından üretilen tüm getiri ve birim pay fiyatları **bilgilendirme amaçlı model tahminidir; yatırım tavsiyesi veya resmi fon fiyatı değildir.** Resmi birim katılma payı fiyatları her iş günü sonunda TEFAS ve ilgili portföy yönetim şirketleri tarafından ilan edilir.
